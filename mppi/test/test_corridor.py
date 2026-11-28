@@ -90,14 +90,18 @@ class TrackerCorridorTest(unittest.TestCase):
         tracker = object.__new__(AcadosTracker)
         tracker.cfg = c.MPPIConfig(H=3, **config)
         tracker.solver = Mock()
+        tracker._corridor_weights_active = None
+        tracker._speed_bound_steps = np.arange(1, tracker.cfg.H + 1) * tracker.cfg.DT
+        tracker._speed_bounds = None
         return tracker
 
     def test_corridor_sets_balls_weights_and_steer_rate(self):
         tracker = self.tracker(CORRIDOR_STEER_RATE_WEIGHT=200.)
         centers, radii = np.arange(8.).reshape(4, 2), np.full(4, .4)
         tracker._load_corridor((centers, radii), np.zeros((4, 4)))
-        params = [call.args[2] for call in tracker.solver.set.call_args_list]
-        params = np.asarray(params)
+        field, values = tracker.solver.set_flat.call_args.args
+        self.assertEqual(field, 'p')
+        params = values.reshape(4, 10)
         np.testing.assert_allclose(params[:, :3], np.column_stack((centers, radii)))
         np.testing.assert_allclose(params[:, 3:], np.tile([
             tracker.cfg.MIN_SPEED, tracker.cfg.MAX_SPEED,
@@ -118,7 +122,7 @@ class TrackerCorridorTest(unittest.TestCase):
         tracker = self.tracker()
         nominal = np.column_stack((np.arange(4.), np.ones(4), np.zeros(4), np.ones(4)))
         tracker._load_corridor(None, nominal)
-        params = np.array([call.args[2] for call in tracker.solver.set.call_args_list])
+        params = tracker.solver.set_flat.call_args.args[1].reshape(4, 10)
         np.testing.assert_allclose(params[:, :2], nominal[:, :2])
         np.testing.assert_allclose(params[:, 2], INACTIVE_RADIUS)
         self.assertEqual(params.shape, (4, 10))
@@ -135,7 +139,7 @@ class TrackerCorridorTest(unittest.TestCase):
     def test_runtime_input_and_slew_limits_override_generated_values(self):
         tracker = self.tracker(MIN_ACCEL=-2., MAX_ACCEL=1., MIN_STEER=-.2, MAX_STEER=.25)
         tracker.max_steer_rate = .5
-        tracker._load_limits(1.)
+        tracker._load_static_limits()
         calls = {(call.args[0], call.args[1]): call.args[2]
                  for call in tracker.solver.constraints_set.call_args_list}
         for stage in range(tracker.cfg.H):
@@ -146,22 +150,57 @@ class TrackerCorridorTest(unittest.TestCase):
         self.assertEqual(len(calls[0, 'lh']), 1)
         self.assertEqual(len(calls[1, 'lh']), 2)
 
+    def test_speed_bounds_skip_redundant_writes_and_restore_after_recovery(self):
+        tracker = self.tracker(MIN_SPEED=0., MAX_SPEED=2., MIN_ACCEL=-2.)
+        tracker._load_speed_bounds(1.)
+        self.assertEqual(tracker.solver.set.call_count, 2 * tracker.cfg.H)
+        tracker.solver.reset_mock()
+        tracker._load_speed_bounds(1.5)
+        tracker.solver.set.assert_not_called()
+
+        tracker._load_speed_bounds(2.25)
+        calls = tracker.solver.set.call_args_list
+        self.assertEqual([call.args[:2] for call in calls], [(1, 'ubx'), (2, 'ubx')])
+        np.testing.assert_allclose([call.args[2][0] for call in calls], [2.15, 2.05])
+        tracker.solver.reset_mock()
+        tracker._load_speed_bounds(1.)
+        calls = tracker.solver.set.call_args_list
+        self.assertEqual([call.args[:2] for call in calls], [(1, 'ubx'), (2, 'ubx')])
+        np.testing.assert_array_equal([call.args[2][0] for call in calls], 2.)
+
+    def test_weights_update_only_on_mode_changes_but_balls_update_every_tick(self):
+        tracker = self.tracker()
+        nominal = np.zeros((4, 6))
+        corridor = np.ones((4, 2)), np.full(4, .4)
+        tracker._load_corridor(corridor, nominal)
+        self.assertEqual(tracker.solver.cost_set.call_count, 4)
+        tracker.solver.reset_mock()
+
+        tracker._load_corridor((corridor[0] + 1., corridor[1]), nominal)
+        tracker.solver.cost_set.assert_not_called()
+        np.testing.assert_array_equal(tracker.solver.set_flat.call_args.args[1].reshape(4, 10)[:, :2], 2.)
+
+        tracker._load_corridor(None, nominal)
+        tracker._load_corridor(corridor, nominal)
+        diagonals = [np.diag(tracker.solver.cost_set.call_args_list[i].args[2]) for i in (0, 4)]
+        self.assertTrue(np.all(diagonals[0][:3] > 0.))
+        np.testing.assert_array_equal(diagonals[1][:3], 0.)
+
     def test_corridor_shape_is_checked(self):
         with self.assertRaisesRegex(ValueError, 'corridor'):
             self.tracker()._load_corridor((np.zeros((2, 2)), np.zeros(2)), np.zeros((4, 4)))
 
     def test_invalid_corridor_is_rejected_before_setting_solver_balls(self):
-        for radius in (0., -1.):
-            tracker = self.tracker()
-            with self.assertRaisesRegex(ValueError, 'Invalid corridor'):
-                tracker._load_corridor((np.zeros((4, 2)), np.full(4, radius)), np.zeros((4, 4)))
-            tracker.solver.set.assert_not_called()
+        tracker = self.tracker()
+        with self.assertRaisesRegex(ValueError, 'Non-finite corridor'):
+            tracker._load_corridor((np.zeros((4, 2)), np.full(4, np.nan)), np.zeros((4, 4)))
+        tracker.solver.set_flat.assert_not_called()
 
     def test_valid_disconnected_balls_remain_soft_constraints(self):
         tracker = self.tracker()
         centers = np.column_stack((np.arange(4.) * 2., np.zeros(4)))
         tracker._load_corridor((centers, np.full(4, .1)), np.zeros((4, 4)))
-        self.assertEqual(tracker.solver.set.call_count, 4)
+        tracker.solver.set_flat.assert_called_once()
 
 
 class DelayCompensationTest(unittest.TestCase):

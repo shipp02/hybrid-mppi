@@ -32,7 +32,7 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
         return tracker._load_formulation(GENERATED)
 
     def test_runtime_limits_and_calibration_need_no_regeneration(self):
-        # Both wider and narrower limits are legal; every bound loads at solve time.
+        # Both wider and narrower limits are legal; bounds come from runtime config.
         ocp = self.load(self.config())
         self.assertEqual(ocp.model.p.numel(), 10)
 

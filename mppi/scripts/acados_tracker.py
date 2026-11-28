@@ -187,6 +187,10 @@ class AcadosTracker:
             ocp = self._load_formulation(directory)
             self.solver = AcadosOcpSolver(
                 ocp, generate=False, build=False, check_reuse_possible=False)
+        self._load_static_limits()
+        self._speed_bound_steps = np.arange(1, cfg.H + 1) * cfg.DT
+        self._speed_bounds = None
+        self._corridor_weights_active = None
 
     def _load_formulation(self, directory):
         """Check compiled structure/dynamics; numerical limits load at runtime."""
@@ -226,45 +230,57 @@ class AcadosTracker:
 
     def _load_reference(self, initial, nominal, controls, targets):
         """Set RTI iterate and tracking targets, including measured initial state."""
-        for stage in range(self.cfg.H):
-            self.solver.set(stage, 'x', nominal[stage])
-            self.solver.set(stage, 'u', controls[stage])
-            self.solver.set(stage, 'yref', np.concatenate(
-                (targets[stage], controls[stage], np.zeros(4))))
-        self.solver.set(self.cfg.H, 'x', nominal[-1])
-        self.solver.set(self.cfg.H, 'yref', np.concatenate((targets[-1], np.zeros(2))))
+        self.solver.set_flat('x', nominal.ravel())
+        self.solver.set_flat('u', controls.ravel())
+        self._load_tracking_targets(controls, targets)
         self.solver.set(0, 'lbx', initial)
         self.solver.set(0, 'ubx', initial)
-        self._load_limits(initial[3])
+        self._load_speed_bounds(initial[3])
 
-    def _load_limits(self, initial_speed):
-        """Override reusable input, slew and speed bounds from runtime config."""
+    def _load_tracking_targets(self, controls, targets):
+        """Pack the stage and terminal nonlinear least-squares references."""
+        stage_refs = np.column_stack((targets[:-1], controls, np.zeros((self.cfg.H, 4))))
+        for stage, target in enumerate(stage_refs):
+            self.solver.set(stage, 'yref', target)
+        self.solver.set(self.cfg.H, 'yref', np.r_[targets[-1], 0., 0.])
+
+    def _load_static_limits(self):
+        """Override generated constraints that are fixed for this tracker instance."""
         lower_u = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
         upper_u = np.array([self.cfg.MAX_ACCEL, self.cfg.MAX_STEER])
         slew = self.max_steer_rate * self.cfg.DT
+        lower_h, upper_h = np.array([-slew, CORRIDOR_LOWER]), np.array([slew, 0.])
         for stage in range(self.cfg.H):
             self.solver.constraints_set(stage, 'lbu', lower_u)
             self.solver.constraints_set(stage, 'ubu', upper_u)
-            lower_h = [-slew] if stage == 0 else [-slew, CORRIDOR_LOWER]
-            upper_h = [slew] if stage == 0 else [slew, 0.0]
-            self.solver.constraints_set(stage, 'lh', np.array(lower_h))
-            self.solver.constraints_set(stage, 'uh', np.array(upper_h))
-        self.solver.constraints_set(self.cfg.H, 'lh', np.array([CORRIDOR_LOWER]))
-        self.solver.constraints_set(self.cfg.H, 'uh', np.array([0.0]))
-        # Permit bounded recovery after noisy/out-of-range odometry.
-        for stage in range(1, self.cfg.H + 1):
-            lower = min(self.cfg.MIN_SPEED,
-                        initial_speed + stage * self.cfg.DT * self.cfg.MAX_ACCEL)
-            upper = max(self.cfg.MAX_SPEED,
-                        initial_speed + stage * self.cfg.DT * self.cfg.MIN_ACCEL)
-            self.solver.set(stage, 'lbx', np.array([lower]))
-            self.solver.set(stage, 'ubx', np.array([upper]))
+            self.solver.constraints_set(stage, 'lh', lower_h[:1] if stage == 0 else lower_h)
+            self.solver.constraints_set(stage, 'uh', upper_h[:1] if stage == 0 else upper_h)
+        self.solver.constraints_set(self.cfg.H, 'lh', lower_h[1:])
+        self.solver.constraints_set(self.cfg.H, 'uh', upper_h[1:])
+
+    def _load_speed_bounds(self, initial_speed):
+        """Update changed bounds; allow bounded recovery from out-of-range odometry."""
+        lower = np.minimum(self.cfg.MIN_SPEED,
+                           initial_speed + self._speed_bound_steps * self.cfg.MAX_ACCEL)
+        upper = np.maximum(self.cfg.MAX_SPEED,
+                           initial_speed + self._speed_bound_steps * self.cfg.MIN_ACCEL)
+        previous = self._speed_bounds
+        self._speed_bounds = None
+        for index, (field, bounds) in enumerate((('lbx', lower), ('ubx', upper))):
+            changed = range(self.cfg.H) if previous is None else np.flatnonzero(
+                bounds != previous[index])
+            for i in changed:
+                self.solver.set(int(i) + 1, field, bounds[i:i + 1])
+        self._speed_bounds = lower, upper
 
     def _load_corridor(self, corridor, nominal):
-        """Ball per stage and its center weight; None leaves the ball inactive."""
+        """Load the moving balls and update weights only when tracker mode changes."""
+        self._load_ball_parameters(corridor, nominal)
+        self._load_corridor_weights(corridor is not None)
+
+    def _load_ball_parameters(self, corridor, nominal):
         if corridor is None:
             balls = np.column_stack((nominal[:, :2], np.full(self.cfg.H + 1, INACTIVE_RADIUS)))
-            weight = 0.0
         else:
             centers, radii = (np.asarray(value, dtype=float) for value in corridor)
             if centers.shape != (self.cfg.H + 1, 2) or radii.shape != (self.cfg.H + 1,):
@@ -272,25 +288,33 @@ class AcadosTracker:
             if not (np.isfinite(centers).all() and np.isfinite(radii).all()):
                 raise ValueError('Non-finite corridor')
             balls = np.column_stack((centers, radii))
-            weight = self.cfg.CORRIDOR_Q
+        parameters = np.empty((self.cfg.H + 1, 10))
+        parameters[:, :3] = balls
+        parameters[:, 3:] = dynamics_parameters(self.cfg)
+        self.solver.set_flat('p', parameters.ravel())
+
+    def _load_corridor_weights(self, active):
+        if self._corridor_weights_active == active:
+            return
+        self._corridor_weights_active = None
+        weight = self.cfg.CORRIDOR_Q if active else 0.0
         stage = np.array(STAGE_WEIGHTS[:-2])
         terminal = np.array(TERMINAL_WEIGHTS[:-2])
-        if corridor is not None:
+        if active:
             # MPPI owns path selection; MPC smooths controls within its corridor.
             stage[:3] = 0.0
             terminal[:3] = 0.0
             stage[-1] = self.cfg.CORRIDOR_STEER_RATE_WEIGHT  # steering change
         stage_w = np.diag(np.r_[stage, weight, weight])
         terminal_w = np.diag(np.r_[terminal, weight, weight])
-        dynamics = np.tile(dynamics_parameters(self.cfg), (self.cfg.H + 1, 1))
-        parameters = np.column_stack((balls, dynamics))
-        for stage in range(self.cfg.H + 1):
-            self.solver.set(stage, 'p', parameters[stage])
-            self.solver.cost_set(stage, 'W', terminal_w if stage == self.cfg.H else stage_w)
+        for stage in range(self.cfg.H):
+            self.solver.cost_set(stage, 'W', stage_w)
+        self.solver.cost_set(self.cfg.H, 'W', terminal_w)
+        self._corridor_weights_active = active
 
     def _read_controls(self, previous_control):
         """Reject unusable RTI output rather than retaining last drive command."""
-        controls = np.array([self.solver.get(k, 'u') for k in range(self.cfg.H)])
+        controls = self.solver.get_flat('u').reshape(self.cfg.H, 2)
         lower = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
         upper = np.array([self.cfg.MAX_ACCEL, self.cfg.MAX_STEER])
         if (not np.isfinite(controls).all() or np.any(controls < lower - 1e-5)
