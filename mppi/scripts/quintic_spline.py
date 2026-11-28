@@ -51,10 +51,10 @@ def fit_quintic_spline(waypoints):
                          points[:, -1].astype(np.float32))
 
 
-def _locate(spline, s):
+def _locate(spline, s, *, method='scan'):
     """Segment index and local arc length of arc-length positions s."""
     s = s % spline.knots[-1]
-    segment = jnp.clip(jnp.searchsorted(spline.knots, s, side='right') - 1,
+    segment = jnp.clip(jnp.searchsorted(spline.knots, s, side='right', method=method) - 1,
                        0, spline.coeffs.shape[0] - 1)
     return segment, s - spline.knots[segment]
 
@@ -83,7 +83,14 @@ def project_onto_spline(spline, point):
 
 def _speed_at(spline, s):
     """Waypoint speed, linearly interpolated so the profile never overshoots."""
-    return jnp.interp(s, spline.knots[:-1], spline.speed, period=spline.knots[-1])
+    # The knots are sorted and include the lap endpoint. Compare all knots
+    # in parallel for this scalar lookup inside the horizon scan.
+    segment, tau = _locate(spline, s, method='compare_all')
+    next_segment = segment + 1
+    next_speed = spline.speed[jnp.where(next_segment == spline.speed.shape[0], 0, next_segment)]
+    start_speed = spline.speed[segment]
+    fraction = tau / (spline.knots[next_segment] - spline.knots[segment])
+    return start_speed + fraction * (next_speed - start_speed)
 
 
 def _advance_along(spline, s0, dt, H, v0, max_accel):
