@@ -28,7 +28,7 @@ from test_control_step import controller as c  # noqa: E402  (controller code wi
 
 BEAM_ANGLES = np.linspace(-2.3562, 2.3557, 811)   # SICK TiM5xx on the car
 # Body around the pose point (the LiDAR, near the front of the car) [m]
-BODY_FRONT, BODY_REAR, HALF_WIDTH = 0.13, 0.37, 0.155
+BODY_FRONT, BODY_REAR, HALF_WIDTH = 0.141, 0.354, 0.132   # measured 2026-11-29
 BOX_HALF = 0.15
 
 
@@ -40,9 +40,6 @@ def load_config(path):
         name = c.config_parameter_name(field.name)
         if name in params:
             values[field.name] = c.config_value(name, field.default, params[name])
-    # The simulated car is the controller's own model, so the measured curvature gain
-    # of the real steering does not apply; the steering delay is simulated.
-    values.update(STEERING_CURVATURE_GAIN=1.0)
     cfg = replace(c.MPPIConfig(), **values)
     return cfg, float(params.get('obstacle_inflation', 0.22)), float(params.get('clearance_range', 0.25))
 
@@ -83,12 +80,24 @@ def steering_reversals(commands, threshold=0.05):
     return int(np.sum(signs[1:] != signs[:-1]))
 
 
+def loop_course(speed, step=0.05, radius=10.0):
+    """Closed loop whose straight y = 0, x in [-5, 40] holds the box; the rest is far away."""
+    straight = np.arange(-5.0, 40.0, step)
+    arc = np.arange(step / radius, np.pi, step / radius)
+    xy = np.vstack((
+        np.column_stack((straight, 0 * straight)),
+        np.column_stack((40.0 + radius * np.sin(arc), radius - radius * np.cos(arc))),
+        np.column_stack((straight[::-1], 0 * straight + 2 * radius)),
+        np.column_stack((-5.0 - radius * np.sin(arc), radius + radius * np.cos(arc)))))
+    d = np.diff(xy, axis=0, append=xy[:1])
+    return np.column_stack((xy, np.arctan2(d[:, 1], d[:, 0]), 0 * xy[:, 0] + speed)).astype(np.float32)
+
+
 def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose_noise=0.0, start_speed=None,
-                   max_steps=250):
+                   appear=None, max_steps=250):
     """Returns (passed, smallest body gap, lateral position at the box, steering reversals,
     speed at the box)."""
-    xs = np.arange(-5.0, 40.0, 0.05)
-    course = jnp.asarray(np.column_stack((xs, 0 * xs, 0 * xs, 0 * xs + speed)).astype(np.float32))
+    course = c.make_course(loop_course(speed))
     grid = c.og.OccupancyGrid.create(
         width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
         inflation_radius=inflation, distance_cap=inflation + clearance_range)
@@ -99,15 +108,16 @@ def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose
     noise = np.random.default_rng(seed)
     sent = [0.0] * delay            # steering commands not yet applied by the car
     gap, side, commands, speed_at_box = np.inf, 0.0, [], np.nan
+    visible = appear is None   # with appear: the box pops up when the bumper is this close
     for _ in range(max_steps):
         prefix = np.array(sent[-delay:], np.float32) if delay else None
         # Localization error: the controller sees a jittered pose, the scan is taken
         # from the true one (like the particle filter on the car).
         seen = x + np.array([pose_noise, pose_noise, pose_noise / 2, 0.0], np.float32) \
             * noise.standard_normal(4).astype(np.float32)
+        visible = visible or box[0] - BOX_HALF - (x[0] + BODY_FRONT) <= appear
         observation = c.ControlObservation(
-            seen, lidar(*x[:3], box, wall), np.float32(cfg.DT), np.bool_(False),
-            np.float32(10.0), prefix)
+            seen, lidar(*x[:3], box if visible else (1e6, 1e6), wall), np.float32(cfg.DT), np.bool_(False), prefix)
         result = c.control_step(state, observation, course, grid, cfg)
         state, grid = result.state, result.grid
         steer = float(result.action[1])
@@ -132,6 +142,8 @@ def main():
     parser.add_argument('--speed', type=float, default=1.5, help='route speed [m/s]')
     parser.add_argument('--start-speed', type=float, default=None,
                         help='speed at the start [m/s], default the route speed (0 = from rest)')
+    parser.add_argument('--appear', type=float, default=None,
+                        help='the box appears when the front bumper is this close [m] (default: always there)')
     parser.add_argument('--seeds', type=int, default=3)
     parser.add_argument('--pose-noise', type=float, default=0.0,
                         help='std of the localization error [m]; the yaw gets half of it in rad')
@@ -146,7 +158,7 @@ def main():
     for seed in range(args.seeds):
         ok, gap, side, reversals, box_speed = drive_past_box(
             cfg, inflation, clearance_range, (args.box_ahead, args.box_left), args.wall, args.speed, seed,
-            args.pose_noise, args.start_speed)
+            args.pose_noise, args.start_speed, args.appear)
         passed += ok and gap > 0
         verdict = 'passed' if ok and gap > 0 else 'CONTACT' if gap <= 0 else 'stopped'
         print(f'  seed {seed}: {verdict:8s} min body gap {gap * 100:5.1f} cm, '

@@ -1,89 +1,58 @@
-"""Shared controller defaults for ROS execution and offline solver generation."""
+"""Controller settings; every field is also a ROS parameter (see car_config.yaml)."""
 import math
 from dataclasses import dataclass
 
 
 @dataclass(frozen=True)
 class MPPIConfig:
-    NX: int = 4  # derived from DYNAMICS: 4 kinematic, 8 dynamic states
-    DYNAMICS: str = "kinematic"  # opt-in "dynamic"; direct MPPI only
-    NU: int = 2  # length of input vector: u = [a, delta]
+    NX: int = 4  # state [x, y, yaw, v]
+    NU: int = 2  # input [accel, steering]
     T: int = 1024  # number of sampled control sequences
-    H: int = 40  # horizon length
-    DT: float = 0.050  # time step [s]
-    INTEGRATOR: str = "rk4"  # "euler" or "rk4" (bonus)
-    SAMPLING: str = "uniform"  # "clip", or bonus: "truncated" (normal) or "uniform"
-    COV_UPDATE: bool = True  # bonus: adapt the sampling std of each step
-    STEER_BIAS: float = 0.15  # left/right proposal steering pulse [rad]
-    BIAS_DURATION: float = 0.3  # pulse duration, then resume nominal steering [s]
-    REFERENCE: str = "quintic"  # "quintic" spline or "linear" waypoint interpolation
-    # speed setpoint = v + a * lead; a P speed loop needs lead ~ 1/gain to realize a
-    SPEED_LEAD_TIME: float = 0.05  # when accelerating
-    BRAKE_LEAD_TIME: float = 0.05  # when braking (speed loops often brake harder)
+    H: int = 30  # horizon length
+    DT: float = 0.050  # time step of the rollouts [s]
+    PERIOD: float = 0.0  # time between control ticks [s]; 0 = DT. Shorter: fresher data per command
 
-    # ---------------------------------------------------
-    # TODO: you may need to tune the following parameters
+    # Sampling
     LAMBDA: float = 0.1  # temperature
     U_STD: tuple = (1.5, 0.15)  # std of the sampled inputs [a, delta]
     NOISE_RHO: float = 0.9  # correlation of the sampled noise from one step to the next
+    COV_UPDATE: bool = True  # adapt the sampling std of each step
     U_STD_MIN: tuple = (0.3, 0.03)  # covariance update: floor of the std
     COV_ALPHA: float = 0.5  # covariance update: blend of the new std
-    # cost() weights the position error along the reference (lag) and across it (lateral)
-    Q: tuple = (1.0, 20.0, 2.0, 1.0)  # state error cost [lag, lateral, yaw, v]
-    Qf: tuple = (2.0, 40.0, 4.0, 1.0)
-    TRACKING_DECAY: float = 1.0  # tracking weight of the last step relative to the first (linear)
-    R: tuple = (0.01, 1.0)  # input cost [a, delta]
-    Rd: tuple = (0.01, 1.0)  # input difference cost [a, delta]
+    # Share of the samples kept as escape candidates (full U_STD, one of them full
+    # braking); they do not enter the normal update, only the choice of a way around
+    EXPLORE_FRACTION: float = 0.25
+
+    # Cost: squared error to the reference [lateral, yaw, speed]
+    Q: tuple = (20.0, 20.0, 20.0)
     OBSTACLE_WEIGHT: float = 10.0  # scale of the blocked-cell penalty
-
-    # Hybrid MPPI-MPC (MPPI-IPDDP, arXiv 2208.02439), tracker_reference:=corridor:
-    # MPC smooths controls inside balls around MPPI, retaining MPPI speed targets.
-    CORRIDOR_R_MAX: float = 0.5  # largest ball radius [m] (paper r_max)
-    CORRIDOR_Q: float = 0.0  # optional MPC position regularizer toward ball centers
-    # solver iterations per tick: the ball constraint has zero gradient at its center,
-    # where the MPPI warm start puts the first linearization
-    CORRIDOR_SQP_ITERS: int = 3
-    # MPC weight on steering change with a corridor; higher is gentler and more robust
-    # to command delay
-    CORRIDOR_STEER_RATE_WEIGHT: float = 10.0
-    # predict the measured state this far ahead [s] with the applied command, so plans
-    # start where the car is when the new command lands (compute delay)
-    DELAY_COMPENSATION: float = 0.0
-    # ---------------------------------------------------
-
-    WB: float = 0.33  # Wheelbase [m]
-    STEERING_CURVATURE_GAIN: float = 1.0  # Applied to tan(steering + offset) / WB in MPPI/MPC
-    STEERING_DELAY_S: float = 0.0  # Steering dead time for direct kinematic MPPI
-    STEERING_OFFSET: float = 0.0  # kinematic: wheels point this much left of the command [rad]
-    MIN_STEER: float = -0.35  # minimum steering angle [rad]
-    MAX_STEER: float = 0.35  # maximum steering angle [rad]
-    MIN_ACCEL: float = -3.0  # minimum acceleration [m/ss]
-    MAX_ACCEL: float = 3.0  # maximum acceleration [m/ss]
-    MIN_SPEED: float = 0.0  # minimum speed [m/s]
-    MAX_SPEED: float = 2.0  # maximum speed [m/s]
-    MAX_SPEED_LEAD: float = 1.0  # kinematic: setpoint may exceed measured speed by this [m/s]
-
-    # Obstacles (kinematic)
-    STOP_MARGIN: float = 0.3  # kinematic: brake to stop this far before an obstacle on the plan [m]
     CLEARANCE_WEIGHT: float = 0.0  # cost of coming near obstacles/walls (inside distance_cap)
+    STOP_MARGIN: float = 0.3  # brake to stop this far before an obstacle on the plan [m]
 
-    # Dynamic bicycle starting estimates, NOT identified real-car parameters.
-    MASS: float = 3.5  # kg
-    YAW_INERTIA: float = 0.05  # kg m^2
-    FRONT_LENGTH: float = 0.16  # COM to front axle [m]; rear length = WB - this
-    TIRE_MU: float = 0.8
-    FRONT_STIFFNESS: float = 20.0  # axle cornering stiffness [N/rad]
-    REAR_STIFFNESS: float = 20.0
-    FRONT_DRIVE_FRACTION: float = 0.5  # longitudinal force split, not torque control
-    SPEED_RESPONSE_TIME: float = 0.25  # closed-loop speed-setpoint response [s]
-    MAX_STEER_RATE: float = 3.14  # command slew [rad/s]
-    DYNAMIC_SUBSTEPS: int = 10  # small steps for tire/lateral dynamics
-    BLEND_LOW_SPEED: float = 0.5  # kinematic below this forward speed [m/s]
-    BLEND_HIGH_SPEED: float = 1.5  # dynamic above this speed [m/s]
-    LATERAL_RESPONSE_TIME: float = 0.1  # low-speed lateral/yaw relaxation [s]
-    MAX_SIDESLIP: float = 0.6  # bounded slip allowed, not a slip reward [rad]
-    MAX_YAW_RATE: float = 5.0  # rad/s
-    ENVELOPE_WEIGHT: float = 100.0
+    # Vehicle
+    WB: float = 0.333  # wheelbase [m]
+    # The measured pose is this far ahead of the rear axle [m] (the car's localization
+    # reports the LiDAR). The model moves the rear axle; obstacles are checked at the pose.
+    REAR_AXLE_TO_POSE: float = 0.0
+    # Grip (car_lab grip test): the tyres hold MAX_LAT_ACCEL of lateral acceleration
+    # [m/s^2]; steered harder, the front slides and the car runs wide. Rollouts turn no
+    # tighter than that, and the speed a rollout is asked to hold is no higher than the
+    # speed at which its own steering uses GRIP_MARGIN of the grip: a turn the car cannot
+    # make at its speed is planned slower. inf = plain kinematic model.
+    MAX_LAT_ACCEL: float = math.inf
+    GRIP_MARGIN: float = 0.8
+    STEERING_DELAY_S: float = 0.0  # from pose stamp to the wheels turning [s]
+    MIN_STEER: float = -0.35  # [rad]
+    MAX_STEER: float = 0.35  # [rad]
+    MIN_ACCEL: float = -2.5  # [m/s^2]
+    MAX_ACCEL: float = 2.5  # [m/s^2]
+    MIN_SPEED: float = 0.0  # [m/s]
+    MAX_SPEED: float = 2.0  # [m/s]
+    MAX_SPEED_LEAD: float = 1.0  # speed setpoint may exceed measured speed by this [m/s]
+
+    @property
+    def control_period(self):
+        return self.PERIOD or self.DT
 
     @property
     def steering_delay_steps(self):
@@ -91,63 +60,23 @@ class MPPIConfig:
 
     def __post_init__(self):
         """Reject unusable settings before tracing any rollout."""
-        if self.CORRIDOR_R_MAX <= 0 or self.CORRIDOR_SQP_ITERS < 1 or self.DELAY_COMPENSATION < 0:
-            raise ValueError('corridor r_max and solver iterations must be positive, delay >= 0')
-        if self.DYNAMICS not in ('kinematic', 'dynamic'):
-            raise ValueError('dynamics must be kinematic or dynamic')
+        if not 0.0 <= self.EXPLORE_FRACTION < 1.0:
+            raise ValueError('explore_fraction must lie in [0, 1)')
+        if not 0.0 <= self.PERIOD <= self.DT:
+            raise ValueError('period must lie in [0, dt]: the plan is shifted by at most one step per tick')
         if self.H < 1 or self.T < 1:
             raise ValueError('horizon and num_samples must be positive')
-        if not math.isfinite(self.STEER_BIAS) or self.STEER_BIAS < 0:
-            raise ValueError('steer_bias must be finite and nonnegative')
-        if not math.isfinite(self.BIAS_DURATION) or self.BIAS_DURATION < 0:
-            raise ValueError('bias_duration must be finite and nonnegative')
         if not math.isfinite(self.MAX_SPEED_LEAD) or self.MAX_SPEED_LEAD <= 0:
             raise ValueError('max_speed_lead must be finite and positive')
         if not math.isfinite(self.CLEARANCE_WEIGHT) or self.CLEARANCE_WEIGHT < 0:
             raise ValueError('clearance_weight must be finite and nonnegative')
-        if not math.isfinite(self.TRACKING_DECAY) or not 0 <= self.TRACKING_DECAY <= 1:
-            raise ValueError('tracking_decay must lie in [0, 1]')
         if not math.isfinite(self.STOP_MARGIN) or self.STOP_MARGIN < 0:
             raise ValueError('stop_margin must be finite and nonnegative')
-        if not math.isfinite(self.STEERING_CURVATURE_GAIN) or self.STEERING_CURVATURE_GAIN <= 0:
-            raise ValueError('steering_curvature_gain must be finite and positive')
-        if not math.isfinite(self.STEERING_OFFSET) or abs(self.STEERING_OFFSET) > 0.1:
-            raise ValueError('steering_offset must be finite and within 0.1 rad')
-        if self.STEERING_OFFSET and self.DYNAMICS != 'kinematic':
-            raise ValueError('steering_offset requires kinematic MPPI')
-        if self.STEERING_CURVATURE_GAIN != 1.0 and self.DYNAMICS != 'kinematic':
-            raise ValueError('steering_curvature_gain requires kinematic MPPI')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
-        if self.STEERING_DELAY_S:
-            if self.DYNAMICS != 'kinematic':
-                raise ValueError('steering_delay_s requires kinematic MPPI')
-            if self.STEERING_DELAY_S >= self.H * self.DT or self.steering_delay_steps >= self.H:
-                raise ValueError('steering delay must be shorter than the rollout horizon')
-        if self.REFERENCE not in ('quintic', 'linear'):
-            raise ValueError('reference must be quintic or linear')
-        object.__setattr__(self, 'NX', 8 if self.DYNAMICS == 'dynamic' else 4)
-        if self.DYNAMICS == 'kinematic':
-            return
-        positive = ('MASS', 'YAW_INERTIA', 'WB', 'TIRE_MU', 'FRONT_STIFFNESS',
-                    'REAR_STIFFNESS', 'SPEED_RESPONSE_TIME', 'MAX_STEER_RATE',
-                    'BLEND_LOW_SPEED', 'LATERAL_RESPONSE_TIME', 'MAX_SIDESLIP',
-                    'MAX_YAW_RATE', 'ENVELOPE_WEIGHT', 'DT', 'MAX_SPEED')
-        if any(not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0
-               for name in positive):
-            raise ValueError('dynamic model scales must be finite and positive')
-        if not 0 < self.FRONT_LENGTH < self.WB:
-            raise ValueError('front_length must lie between zero and wheelbase')
-        if not 0 <= self.FRONT_DRIVE_FRACTION <= 1:
-            raise ValueError('front_drive_fraction must lie in [0, 1]')
-        if not math.isfinite(self.BLEND_HIGH_SPEED) or self.BLEND_HIGH_SPEED <= self.BLEND_LOW_SPEED:
-            raise ValueError('blend_high_speed must exceed blend_low_speed')
-        if not isinstance(self.DYNAMIC_SUBSTEPS, int) or self.DYNAMIC_SUBSTEPS < 1:
-            raise ValueError('dynamic_substeps must be a positive integer')
-        if (self.MIN_SPEED != 0 or not math.isfinite(self.MIN_ACCEL)
-                or not math.isfinite(self.MAX_ACCEL) or not self.MIN_ACCEL < 0 < self.MAX_ACCEL):
-            raise ValueError('dynamic model requires forward-only speed and signed acceleration')
-        if not -math.pi / 2 < self.MIN_STEER < 0 < self.MAX_STEER < math.pi / 2:
-            raise ValueError('dynamic steering bounds must straddle zero inside (-pi/2, pi/2)')
-        if self.H < 1 or self.T < 1:
-            raise ValueError('dynamic horizon and sample count must be positive')
+        if not math.isfinite(self.REAR_AXLE_TO_POSE) or self.REAR_AXLE_TO_POSE < 0:
+            raise ValueError('rear_axle_to_pose must be finite and nonnegative')
+        if not self.MAX_LAT_ACCEL > 0 or not 0 < self.GRIP_MARGIN <= 1:
+            raise ValueError('need max_lat_accel > 0 and 0 < grip_margin <= 1')
+        if self.steering_delay_steps >= self.H:
+            raise ValueError('steering delay must be shorter than the rollout horizon')

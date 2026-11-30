@@ -19,7 +19,7 @@ class PassOnOneSideTest(unittest.TestCase):
             inflation_radius=0.22, distance_cap=0.47)
         ranges = np.full(811, 10.0, np.float32)
         ranges[400:411] = 2.0                       # small object 2 m straight ahead
-        self.grid = grid.from_scan(jnp.asarray(ranges))
+        self.grid = grid.from_scan(jnp.asarray(ranges), jnp.zeros(3))
         self.x0 = jnp.array([0.0, 0.0, 0.0, 3.0])
         steps = np.arange(self.cfg.H + 1) * self.cfg.DT * 3.0
         self.ref = jnp.asarray(np.column_stack((steps, 0 * steps, 0 * steps, 0 * steps + 3.0)))
@@ -30,12 +30,13 @@ class PassOnOneSideTest(unittest.TestCase):
 
     def choose(self, mean, samples, costs):
         X = c.rollout(self.x0, samples, self.cfg)
-        obstacle = jax.vmap(lambda Xs: (~self.grid.is_free(
-            c.trajectory_to_car_frame(Xs[1:], 0.0, 0.0, 0.0))).astype(jnp.float32))(X)
-        C = jnp.broadcast_to(jnp.asarray(costs, jnp.float32)[:, None], obstacle.shape) / self.cfg.H
+        depths = jax.vmap(lambda Xs: jnp.max(jnp.maximum(
+            self.grid.spec.inflation_radius - self.grid.clearance(
+                c.trajectory_to_car_frame(Xs[1:], 0.0, 0.0, 0.0)), 0.0)))(X)
+        C = jnp.broadcast_to(jnp.asarray(costs, jnp.float32)[:, None], (len(costs), self.cfg.H)) / self.cfg.H
         S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)
         weights = c.mppi_weights(S, self.cfg)
-        U, _, self.fallback_used = c.pass_on_one_side(mean, weights, samples, X, S, C, obstacle, self.ref,
+        U, _, self.fallback_used = c.pass_on_one_side(mean, weights, samples, X, S, C, depths, self.ref,
                                   self.x0, self.cfg, self.grid)
         return U
 
@@ -76,7 +77,7 @@ class PassOnOneSideTest(unittest.TestCase):
         self.assertTrue(bool(jnp.all(U[:, 0] <= 0.0)))
         stopped = c.brake_before_collision(self.straight.at[:, 0].set(3.0),
                                            self.x0.at[3].set(0.0), self.cfg, self.grid)
-        # from rest the car may still crawl forward
+        # from rest, 2 m away, it may accelerate again
         self.assertTrue(bool(jnp.all(stopped[:, 0] > 0.0)))
         np.testing.assert_allclose(U[:, 1], self.straight[:, 1])
 

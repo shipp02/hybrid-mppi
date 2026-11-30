@@ -1,4 +1,4 @@
-"""Quintic spline reference for MPPI and the acados tracker, no ROS needed."""
+"""Quintic spline reference for MPPI, no ROS needed."""
 import unittest
 
 import jax
@@ -8,7 +8,6 @@ from scipy.interpolate import make_interp_spline
 
 from test_control_step import controller as c
 import quintic_spline as qs
-from acados_tracker import prepare_reference
 
 RADIUS = 5.0
 SPEED = 2.0
@@ -59,6 +58,16 @@ class QuinticSplineTest(unittest.TestCase):
         np.testing.assert_allclose(np.hypot(ref[:, 0], ref[:, 1]), RADIUS, atol=1e-3)
         self.assertTrue(np.all(np.hypot(*np.diff(ref[:, :2], axis=0).T) < 0.2))
 
+    def test_speed_interpolation_matches_periodic_interp(self):
+        waypoints = circle_waypoints(jitter=0.02)
+        waypoints[:, -1] = np.linspace(0.5, 3.0, len(waypoints))
+        spline = qs.fit_quintic_spline(waypoints)
+        lap = spline.knots[-1]
+        queries = np.concatenate((spline.knots, [-0.1, lap - 0.1, lap + 0.1],
+                                  np.random.default_rng(2).uniform(-2 * lap, 2 * lap, 500)))
+        expected = jnp.interp(queries, spline.knots[:-1], spline.speed, period=lap)
+        np.testing.assert_allclose(jax.jit(qs._speed_at)(spline, queries), expected, atol=1e-6)
+
     def test_speed_ramps_from_current_speed(self):
         spline = qs.fit_quintic_spline(circle_waypoints())
         ref = qs.sample_quintic_reference(RADIUS, 0.0, spline, 0.05, 10,
@@ -80,8 +89,7 @@ class QuinticControlStepTest(unittest.TestCase):
             jnp.array([RADIUS, 0., np.pi / 2, 1.]), jnp.full((21,), 3.),
             jnp.float32(0.05), jnp.bool_(False))
 
-    def test_quintic_is_default_and_drives_reference(self):
-        self.assertEqual(c.MPPIConfig().REFERENCE, 'quintic')
+    def test_quintic_drives_reference(self):
         result = c.control_step(self.state, self.observation, self.course,
                                 self.grid, self.cfg)
         x0 = self.observation.x0
@@ -98,38 +106,6 @@ class QuinticControlStepTest(unittest.TestCase):
         jax.block_until_ready(c.control_step(*args))
         with jax.transfer_guard('disallow'):
             jax.block_until_ready(c.control_step(*args))
-
-
-class TrackerReferenceTest(unittest.TestCase):
-    def setUp(self):
-        self.cfg = c.MPPIConfig(H=4)
-        self.x0 = np.array([0., 0., np.pi - 0.05, 1.])
-        self.states = np.tile(self.x0, (5, 1))
-        self.controls = np.zeros((4, 2))
-        self.previous = np.zeros(2)
-
-    def test_nominal_is_target_without_reference(self):
-        _, nominal, _, targets = prepare_reference(
-            self.x0, self.states, self.controls, self.previous, self.cfg)
-        np.testing.assert_allclose(targets, self.states)
-        np.testing.assert_allclose(nominal[1:, :4], self.states[1:])
-
-    def test_spline_reference_is_target_with_aligned_yaw(self):
-        reference = self.states.copy()
-        reference[:, 0] = np.arange(5) * 0.1
-        reference[:, 2] = [np.pi - 0.04, -np.pi + 0.02, -np.pi + 0.06, -np.pi + 0.1,
-                           -np.pi + 0.14]  # crosses +-pi
-        _, nominal, _, targets = prepare_reference(
-            self.x0, self.states, self.controls, self.previous, self.cfg, reference)
-        np.testing.assert_allclose(targets[:, 0], reference[:, 0])
-        self.assertTrue(np.all(np.abs(np.diff(targets[:, 2])) < 0.1))
-        self.assertLess(abs(targets[0, 2] - self.x0[2]), 0.1)
-        np.testing.assert_allclose(nominal[1:, :4], self.states[1:])
-
-    def test_reference_shape_is_checked(self):
-        with self.assertRaisesRegex(ValueError, 'dimensions'):
-            prepare_reference(self.x0, self.states, self.controls, self.previous,
-                              self.cfg, np.zeros((3, 4)))
 
 
 if __name__ == '__main__':

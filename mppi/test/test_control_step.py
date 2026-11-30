@@ -4,6 +4,7 @@ Load unchanged controller definitions while excluding ROS imports. This keeps
 numerical tests usable on simulation-only developer machines.
 """
 import ast
+from dataclasses import replace
 import sys
 import types
 import unittest
@@ -26,6 +27,7 @@ def load_controller():
                'selected_path_publisher', 'os', 'quintic_spline', 'corridor', 'stage_profiler'}
     tree.body = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))
+                 or isinstance(node, ast.Assign) and isinstance(node.value, ast.Constant)
                  or isinstance(node, ast.ImportFrom) and node.module in allowed
                  or isinstance(node, ast.Import)
                  and all(alias.name in allowed for alias in node.names)]
@@ -41,8 +43,7 @@ controller = load_controller()
 
 class ControlStepTest(unittest.TestCase):
     def setUp(self):
-        # legacy parity reconstructs the linear reference on an open line
-        self.cfg = controller.MPPIConfig(H=5, T=8, REFERENCE='linear')
+        self.cfg = controller.MPPIConfig(H=5, T=8)
         self.grid = controller.og.OccupancyGrid.create(
             width=1.0, height=2.0, middle=(0.5, 0.3), resolution=0.2,
             num_beams=21, distance_cap=0.2, inflation_radius=0.1)
@@ -58,26 +59,18 @@ class ControlStepTest(unittest.TestCase):
             jnp.float32(0.017), jnp.bool_(False))
 
     def legacy_step(self, state, obs, cfg):
-        # Independent reconstruction of the former callback's compute path.
+        # The control step composed by hand from its parts.
         U, std = state.U, state.U_std
         if bool(obs.reset):
             U = jnp.zeros_like(U)
             std = jnp.broadcast_to(jnp.array(cfg.U_STD), std.shape)
         U = controller.shift_sequence(U, obs.elapsed, U[-1], cfg.DT)
-        if cfg.COV_UPDATE:
-            std = controller.shift_sequence(std, obs.elapsed, jnp.array(cfg.U_STD), cfg.DT)
-        grid = self.grid.from_scan(obs.ranges)
-        ref = controller.calc_interpolated_ref_trajectory_gpu(
-            obs.x0[0], obs.x0[1], *self.course.waypoints.T, cfg.DT, cfg.H,
-            v0=obs.x0[3], max_accel=cfg.MAX_ACCEL)
+        std = controller.shift_sequence(std, obs.elapsed, jnp.array(cfg.U_STD), cfg.DT)
+        grid = self.grid.from_scan(obs.ranges, obs.x0[:3])
+        ref = controller.build_reference(obs.x0, self.course, cfg)
         key, subkey = jax.random.split(state.key)
-        if cfg.COV_UPDATE:
-            U, std, samples, weights, _ = controller.mppi_step_cov(
-                subkey, U, std, obs.x0, ref, cfg, grid)
-        else:
-            U, samples, weights, _ = controller.mppi_step(
-                subkey, U, obs.x0, ref, cfg, grid)
-        return controller.ControllerState(key, U, std), grid, ref, samples, weights
+        update = controller.mppi_update(subkey, U, std, obs.x0, ref, cfg, grid)
+        return controller.ControllerState(key, update.controls, update.std), grid
 
     def test_parity_and_visualization(self):
         for covariance in (False, True):
@@ -86,7 +79,7 @@ class ControlStepTest(unittest.TestCase):
             for elapsed, reset in ((0., False), (0.017, False), (0.05, True)):
                 obs = self.observation._replace(
                     elapsed=jnp.float32(elapsed), reset=jnp.bool_(reset))
-                expected, grid, ref, samples, weights = self.legacy_step(state, obs, cfg)
+                expected, grid = self.legacy_step(state, obs, cfg)
                 for export_path in (False, True):
                     with self.subTest(covariance=covariance, elapsed=elapsed,
                                       reset=reset, export_path=export_path):
@@ -112,33 +105,54 @@ class ControlStepTest(unittest.TestCase):
                 result = controller.control_step(*args, export_path=export_path)
                 jax.block_until_ready(result)
             self.assertEqual(result.action.devices(), self.state.U.devices())
-            self.assertEqual(result.selection_metrics.devices(), self.state.U.devices())
-            self.assertEqual(result.selection_metrics.shape, (4,))
-            self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
+            self.assertEqual(result.one_side.devices(), self.state.U.devices())
 
     def test_callback_dispatches_once(self):
         node = object.__new__(controller.MPPI)
         node.control_state, node.course, node.grid, node.config = (
             self.state, self.course, self.grid, self.cfg)
-        node.tracker = None
         node.get_clock = Mock()
         node._prepare_control_observation = Mock(return_value=self.observation)
         node.path_publisher = None
+        node.publish_selected_paths_enabled = node.publish_top_paths_enabled = False
         node._publish_control_result = Mock()
+        node._publish_metrics = Mock()
         node._log_control_stats = Mock()
-        with patch.object(controller, 'control_step', wraps=controller.control_step) as dispatch:
+        with patch.object(controller, 'packed_control_step',
+                          wraps=controller.packed_control_step) as dispatch:
             node.control_callback()
             self.assertEqual(dispatch.call_count, 1)
         node._publish_control_result.assert_called_once()
+
+    def test_packed_step_matches_control_step(self):
+        for prefix, scan_pose in ((None, None), (np.array([0.1, -0.2], np.float32),
+                                                 np.array([0.3, -0.1, 0.2], np.float32))):
+            cfg = replace(self.cfg, STEERING_DELAY_S=0.0 if prefix is None else 2 * self.cfg.DT)
+            observation = controller.ControlObservation(
+                np.array([0., 0., 0.1, 1.], np.float32), np.full(21, 3., np.float32),
+                np.float32(0.017), np.bool_(False), prefix, scan_pose)
+            args = (self.state, observation, self.course, self.grid, cfg)
+            plain = controller.control_step(*args, export_path=True)
+            result, readback = controller.packed_control_step(
+                self.state, controller.pack_observation(observation), *args[2:], export_path=True)
+            action, one_side, path_xy = controller.unpack_readback(readback)
+            np.testing.assert_allclose(action, plain.action, atol=1e-6)
+            np.testing.assert_allclose(path_xy, plain.path_xy, atol=1e-6)
+            np.testing.assert_allclose(result.state.U, plain.state.U, atol=1e-6)
+            self.assertEqual(one_side, bool(plain.one_side))
+        _, readback = controller.packed_control_step(
+            self.state, controller.pack_observation(observation), *args[2:])
+        self.assertIsNone(controller.unpack_readback(readback)[2])
 
     def test_warmup_preserves_live_state(self):
         node = object.__new__(controller.MPPI)
         node.control_state, node.course, node.grid, node.config = (
             self.state, self.course, self.grid, self.cfg)
-        node.tracker = None
         node.path_publisher = Mock()
+        node.publish_selected_paths_enabled, node.publish_top_paths_enabled = True, False
         node.get_logger = Mock()
-        with patch.object(controller, 'control_step', wraps=controller.control_step) as dispatch:
+        with patch.object(controller, 'packed_control_step',
+                          wraps=controller.packed_control_step) as dispatch:
             node._warm_up()
             dispatch.assert_called_once()
             self.assertTrue(dispatch.call_args.kwargs['export_path'])
@@ -208,22 +222,6 @@ class LaunchDeviceTest(unittest.TestCase):
             node, = self.load_launch(name)
             self.assertIs(node.parameters[0]['use_cpu'], True)
             self.assertEqual(node.parameters[0]['odom_topic'], '/ego_racecar/odom')
-            self.assertEqual(node.parameters[0]['tracker'], 'acados')
-            self.assertEqual(node.parameters[0]['tracker_reference'], 'corridor')
-            self.assertEqual(node.parameters[0]['delay_compensation'], 0.03)
-
-    def test_car_requires_gpu_and_explicit_odometry(self):
-        *arguments, node = self.load_launch('car_launch.py')
-        defaults = dict(arguments)
-        self.assertNotIn('default_value', defaults['odom_topic'])
-        self.assertEqual(defaults['track']['default_value'], 'levine')
-        self.assertEqual(defaults['use_cpu']['default_value'], 'false')
-        self.assertEqual(defaults['dynamics']['default_value'], 'kinematic')
-        self.assertEqual(node.parameters[0]['use_cpu'],
-                         (('configuration', 'use_cpu'), bool))
-        self.assertEqual(node.parameters[0]['dynamics'], ('configuration', 'dynamics'))
-        self.assertEqual(node.parameters[0]['odom_topic'],
-                         ('configuration', 'odom_topic'))
 
 
 if __name__ == '__main__':

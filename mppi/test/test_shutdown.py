@@ -29,7 +29,7 @@ class StopOnShutdownTest(unittest.TestCase):
         node.config = c.MPPIConfig()
         node.drive_publisher = Mock()
         node.get_clock = Mock()
-        node._last_tracker_action = node._last_drive_command = None
+        node._last_drive_command = None
         return node
 
     def test_stop_vehicle_publishes_zero_commands(self):

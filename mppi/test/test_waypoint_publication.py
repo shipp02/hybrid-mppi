@@ -3,7 +3,7 @@ import ast
 from pathlib import Path
 from types import SimpleNamespace
 import unittest
-from unittest.mock import MagicMock, Mock
+from unittest.mock import Mock
 
 
 def marker_message():
@@ -36,12 +36,9 @@ def load_publication():
 
 
 class WaypointPublicationTest(unittest.TestCase):
-    def test_static_marker_and_latched_qos(self):
+    def test_latched_qos_and_periodic_refresh(self):
         publish, _ = load_publication()
         node = Mock()
-        node.waypoints = MagicMock()
-        node.waypoints.__getitem__.return_value = [(1., 2.), (-2., 5.)]
-        node.get_parameter.return_value.value = 'custom_map'
         publish(node)
         message_type, topic, qos = node.create_publisher.call_args.args
         self.assertEqual(topic, '/mppi/waypoints')
@@ -49,19 +46,9 @@ class WaypointPublicationTest(unittest.TestCase):
         self.assertEqual(qos.history, 'keep_last')
         self.assertEqual(qos.reliability, 'reliable')
         self.assertEqual(qos.durability, 'transient_local')
-        node.waypoints_publisher.publish.assert_called_once()
-        marker = node.waypoints_publisher.publish.call_args.args[0]
-        self.assertEqual(marker.header.frame_id, 'custom_map')
-        self.assertEqual(marker.header.stamp, node.get_clock().now().to_msg())
-        self.assertEqual([(p.x, p.y, p.z) for p in marker.points],
-                         [(1., 2., 0.), (-2., 5., 0.)])
-        self.assertEqual(marker.type, message_type.POINTS)
-        self.assertEqual(marker.action, message_type.ADD)
-        self.assertEqual(marker.pose.orientation.w, 1.)
-        self.assertGreater(marker.scale.x, 0.)
-        self.assertGreater(marker.color.a, 0.)
-        self.assertEqual((marker.lifetime.sec, marker.lifetime.nanosec), (0, 0))
-        node.create_timer.assert_not_called()
+        self.assertIs(node.waypoints_marker, node._waypoints_marker.return_value)
+        node._republish_waypoints.assert_called_once()
+        node.create_timer.assert_called_once_with(1.0, node._republish_waypoints)
 
     def test_publication_called_only_at_startup(self):
         _, node_class = load_publication()

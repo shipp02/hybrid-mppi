@@ -5,6 +5,7 @@ The arguments below are only for quick changes at the track:
 
     ros2 launch hybrid_mppi car_launch.py
     ros2 launch hybrid_mppi car_launch.py max_speed:=1.5 run_label:=levine_1p5
+    ros2 launch hybrid_mppi car_launch.py track:=testmap2_ring_v3.csv speed_scale:=1.1 max_speed:=3.5
     ros2 launch hybrid_mppi car_launch.py config_file:=$HOME/tune/aggressive.yaml
     ros2 launch hybrid_mppi car_launch.py record:=false
 
@@ -34,17 +35,16 @@ from launch.substitutions import LaunchConfiguration
 from launch_ros.actions import Node
 from launch_ros.parameter_descriptions import ParameterValue
 
-OVERRIDE_TYPES = {'track': str, 'max_speed': float, 'use_cpu': bool}
+OVERRIDE_TYPES = {'track': str, 'max_speed': float, 'speed_scale': float, 'use_cpu': bool}
 METRICS = ('route_speed', 'commanded_speed', 'measured_speed',
            'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms',
-           'selected_mode_nominal', 'selected_mode_left', 'selected_mode_right',
-           'fallback_used')
+           'one_side')
 RECORDED_TOPICS = [
     '/tf', '/tf_static', '/map', '/scan',
-    '/odom', '/pf/pose/odom', '/pf/viz/inferred_pose', '/pf/viz/particles',
+    '/odom', '/pf/pose/odom', '/fusion/pose/odom', '/pf/viz/inferred_pose', '/pf/viz/particles',
     '/drive', '/teleop', '/ackermann_cmd', '/joy', '/sensors/core',
     '/mppi/waypoints', '/mppi/selected_paths', '/mppi/top_paths', '/mppi/best_path_costs',
-    '/mppi/occupancy_grid', '/mppi/map_obstacles', '/mppi/corridor',
+    '/mppi/occupancy_grid',
     *(f'/mppi/metrics/{name}' for name in METRICS),
     '/rosout',
 ]
@@ -137,6 +137,9 @@ def generate_launch_description():
             'track', default_value='', description='Waypoint CSV (default: config file)'),
         DeclareLaunchArgument(
             'max_speed', default_value='', description='Speed cap [m/s] (default: config file)'),
+        DeclareLaunchArgument(
+            'speed_scale', default_value='',
+            description='Factor on the waypoint speeds, before the cap (default: config file)'),
         DeclareLaunchArgument(
             'use_cpu', default_value='', description='Run JAX on CPU (default: config file)'),
         DeclareLaunchArgument(
