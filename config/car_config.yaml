@@ -8,7 +8,7 @@ mppi_node:
   ros__parameters:
 
     # ------------------------------------------------------------ route & speed
-    track: testmap2_ring.csv   # mppi/waypoints/, columns x,y,v or x,y,yaw,v (map frame)
+    track: houston2.csv   # mppi/waypoints/, columns x,y,v or x,y,yaw,v (map frame)
     speed_scale: 1.0           # factor on the waypoint speeds; corner grip use grows with its square
     max_speed: 2.0             # cap on the scaled waypoint speeds and the published speed [m/s]
     min_speed: 0.0
