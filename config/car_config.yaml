@@ -29,7 +29,13 @@ mppi_node:
     horizon: 30                # 1.5 s look-ahead
     num_samples: 4096          # on the car's GPU 1024 and 4096 take the same 9 ms (transfer overhead dominates)
     lambda: 0.1
-    u_std: [1.5, 0.15]         # sampling std [accel m/s^2, steering rad]
+    # Sampling std [accel m/s^2, steering rad]. It is the spread of the escape candidates
+    # and the cap of the adapted std (which stays near u_std_min while following the
+    # route). Steering 0.3 makes the candidates cover the whole steering range from any
+    # plan: with 0.15 they could not reach "left, then right" between two obstacles, and
+    # the car stopped facing the wall with the way open (houston2, 2026-11-30;
+    # tools/scenarios/houston2_three_boxes.npy).
+    u_std: [1.5, 0.3]
     noise_rho: 0.9             # time correlation of the sampling noise
     cov_update: true
     u_std_min: [0.3, 0.03]
@@ -56,7 +62,9 @@ mppi_node:
     # to 3 m/s^2, the front slides from 3.7. Rollouts run wide beyond it, and a rollout that
     # steers hard is asked to drive no faster than grip_margin of the grip allows, so a turn
     # too tight for the speed is taken slower. No effect below about 1.6 m/s.
-    max_lat_accel: 3.7
+    # Race venue floor (houston maps), car_lab grip 2026-11-30, 8 runs: levels off at
+    # 3.9-4.2 m/s^2. The testmap floor gave 3.7.
+    max_lat_accel: 4.0
     grip_margin: 0.8
     min_steer: -0.36           # real angles the servo reaches: right -0.364, left +0.381
     max_steer: 0.38            # (min turning radius: right 0.89 m, left 0.83 m)

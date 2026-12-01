@@ -26,7 +26,8 @@ from visualization_msgs.msg import Marker
 
 from controller_config import MPPIConfig
 import occupancy_grid as og
-from quintic_spline import QuinticSpline, fit_quintic_spline, sample_quintic_reference
+from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, project_onto_spline,
+                            sample_quintic_reference)
 from selected_path_publisher import PathPublisherProcess, PUBLISH_PERIOD
 from utils import shift_sequence
 
@@ -128,19 +129,48 @@ def trajectory_to_grid_frame(trajectory, grid, cfg):
 
 # ---------------------------------------------------------------- cost
 
-def cost_components(X, U, ref, cfg, grid):
-    """Per-step cost terms of one rollout X (H+1, NX) against the reference."""
-    error = X[1:] - ref[1:]
-    yaw_ref = ref[1:, 2]
-    lateral = -jnp.sin(yaw_ref) * error[:, 0] + jnp.cos(yaw_ref) * error[:, 1]
-    yaw_error = jnp.arctan2(jnp.sin(error[:, 2]), jnp.cos(error[:, 2]))
+def speed_error_squared(speed, wanted, grip_speed):
+    """Squared speed error of a rollout that should drive `wanted`, but no faster than
+    `grip_speed`, the speed its own steering allows.
+
+    Slower than both: the error to `wanted`. Faster than grip_speed: the speed given up
+    by steering (wanted - grip_speed) and the excess over grip_speed, both squared, so
+    the best speed for a given steering is grip_speed, and steering never lowers the cost.
+    Measuring the error to min(wanted, grip_speed) instead rewarded steering: a rollout
+    slower than `wanted` cut its error by steering more, sampled steering noise
+    included. The sampling spread then stayed wide and the car held about 3 m/s on a
+    straight with a 6 m/s target (houston2, 2026-11-30).
+    """
+    limit = jnp.minimum(wanted, grip_speed)
+    return (wanted - jnp.minimum(speed, limit)) ** 2 + jnp.maximum(speed - limit, 0.0) ** 2
+
+
+def cost_components(X, U, ref, cfg, grid, route=None):
+    """Per-step cost terms of one rollout X (H+1, NX) against the reference.
+
+    route (race mode, see route_ahead): errors to the nearest route point instead of
+    the time-indexed reference, and the speed target is as fast as the grip allows.
+    """
     q_lateral, q_yaw, q_speed = cfg.Q
-    # Speed target: the reference speed, or lower where this rollout's own steering needs
-    # it: the speed at which that steering uses GRIP_MARGIN of the grip.
+    # The speed at which this rollout's own steering uses GRIP_MARGIN of the grip.
     grip_speed = jnp.sqrt(cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL * cfg.WB
                           / jnp.maximum(jnp.abs(jnp.tan(U[:, 1])), 1e-3))
-    speed_error = X[1:, 3] - jnp.minimum(ref[1:, 3], grip_speed)
-    tracking = q_lateral * lateral ** 2 + q_yaw * yaw_error ** 2 + q_speed * speed_error ** 2
+    if route is None:
+        error = X[1:] - ref[1:]
+        yaw_ref = ref[1:, 2]
+        lateral = -jnp.sin(yaw_ref) * error[:, 0] + jnp.cos(yaw_ref) * error[:, 1]
+        yaw_error = jnp.arctan2(jnp.sin(error[:, 2]), jnp.cos(error[:, 2]))
+        speed_cost = q_speed * speed_error_squared(X[1:, 3], ref[1:, 3], grip_speed)
+    else:
+        distance = ((X[1:, None, 0] - route[None, :, 0]) ** 2
+                    + (X[1:, None, 1] - route[None, :, 1]) ** 2)
+        nearest = route[jnp.argmin(distance, axis=1)]
+        lateral = (-jnp.sin(nearest[:, 2]) * (X[1:, 0] - nearest[:, 0])
+                   + jnp.cos(nearest[:, 2]) * (X[1:, 1] - nearest[:, 1]))
+        yaw_error = jnp.arctan2(jnp.sin(X[1:, 2] - nearest[:, 2]), jnp.cos(X[1:, 2] - nearest[:, 2]))
+        speed_cost = (q_speed * speed_error_squared(X[1:, 3], jnp.minimum(cfg.MAX_SPEED, nearest[:, 3]), grip_speed)
+                      - cfg.PROGRESS_WEIGHT * X[1:, 3] * jnp.cos(yaw_error))
+    tracking = q_lateral * lateral ** 2 + q_yaw * yaw_error ** 2 + speed_cost
 
     # Obstacles: a penalty for each step inside an inflated zone, larger near the car
     # and deeper inside the zone (so samples that leave the zone sooner are preferred).
@@ -325,7 +355,7 @@ class MPPIUpdate(NamedTuple):
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False):
+                export_top_paths=False, route=None):
     """Sample around U, roll out, weight by cost-to-go, average.
 
     The average is over the samples around the current plan only. If it runs into an
@@ -333,7 +363,8 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
     """
     samples = sample_controls(key, U, U_std, cfg)
     X = rollout(x0, samples, cfg, steering_prefix)
-    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None))(X, samples, ref, cfg, grid)
+    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
+        X, samples, ref, cfg, grid, route)
     C = total_cost(parts)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
     weights = mppi_weights(S, cfg, jnp.arange(cfg.T) >= explore_count(cfg))
@@ -402,6 +433,32 @@ def prepare_warm_start(state, observation, cfg):
     return ControllerState(state.key, U, U_std)
 
 
+ROUTE_POINTS = 128   # race mode: route points the rollouts are measured against
+
+
+def route_ahead(x0, course, cfg):
+    """Race mode: [x, y, yaw, corner speed] of ROUTE_POINTS route points from just behind
+    the car to as far as MAX_SPEED reaches in the horizon (5-6 cm apart at 4 m/s).
+
+    Corner speed: the speed at which the route's own curvature uses GRIP_MARGIN of the
+    grip (curvature over +-0.25 m). Rollouts are asked to be no faster there, so they
+    brake before a corner instead of in it.
+    """
+    s0 = project_onto_spline(course.spline, x0[:2])
+    reach = cfg.MAX_SPEED * cfg.H * cfg.DT + 1.0
+    s = s0 - 0.3 + jnp.linspace(0.0, reach + 0.3, ROUTE_POINTS)
+    position, yaw = evaluate_pose(course.spline, s)
+    spacing = (reach + 0.3) / (ROUTE_POINTS - 1)
+    turn = jnp.diff(yaw)
+    turn = jnp.arctan2(jnp.sin(turn), jnp.cos(turn))
+    span = max(int(round(0.25 / spacing)), 1)
+    kernel = jnp.ones(2 * span + 1) / (2 * span + 1)
+    curvature = jnp.abs(jnp.concatenate((turn, turn[-1:]))) / spacing
+    curvature = jnp.convolve(jnp.pad(curvature, span, mode='edge'), kernel, mode='valid')
+    corner_speed = jnp.sqrt(cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL / jnp.maximum(curvature, 1e-3))
+    return jnp.column_stack((position, yaw, corner_speed))
+
+
 def build_reference(x0, course, cfg):
     """Reference states along the spline from the nearest point, speed ramped from v0."""
     return sample_quintic_reference(
@@ -423,9 +480,10 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
     x0 = pose_ahead(measured, -cfg.REAR_AXLE_TO_POSE)
     reference = build_reference(x0, course, cfg)
     key, sample_key = jax.random.split(state.key)
+    route = route_ahead(x0, course, cfg) if cfg.RACE_MODE else None
     update = mppi_update(sample_key, state.U, state.U_std, x0, reference, cfg, grid,
                          steering_prefix=observation.steering_prefix,
-                         export_top_paths=export_top_paths)
+                         export_top_paths=export_top_paths, route=route)
     path_xy = None
     if export_path:
         path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]

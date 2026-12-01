@@ -41,6 +41,18 @@ class MPPIConfig:
     # make at its speed is planned slower. inf = plain kinematic model.
     MAX_LAT_ACCEL: float = math.inf
     GRIP_MARGIN: float = 0.8
+    # Race mode: drive as fast as the grip, the obstacles and MAX_SPEED allow, whatever
+    # the waypoint speeds. The speed term pulls toward the lowest of MAX_SPEED, the speed
+    # at which the rollout's own steering uses GRIP_MARGIN of the grip, and the same for
+    # the route's curvature where the rollout is (so it brakes before corners), with the
+    # same weight q_speed. Lateral and heading errors are taken to the nearest point of
+    # the route, not to the reference point of the same time step, which a faster car
+    # leaves behind.
+    RACE_MODE: bool = False
+    # Race mode only: each step also earns PROGRESS_WEIGHT x its speed along the route.
+    # Alone (without the speed term) it stopped the car at small weights: random
+    # steering costs more at speed, so the slow samples won the average.
+    PROGRESS_WEIGHT: float = 0.0
     STEERING_DELAY_S: float = 0.0  # from pose stamp to the wheels turning [s]
     MIN_STEER: float = -0.35  # [rad]
     MAX_STEER: float = 0.35  # [rad]
@@ -76,6 +88,8 @@ class MPPIConfig:
             raise ValueError('steering_delay_s must be finite and nonnegative')
         if not math.isfinite(self.REAR_AXLE_TO_POSE) or self.REAR_AXLE_TO_POSE < 0:
             raise ValueError('rear_axle_to_pose must be finite and nonnegative')
+        if not math.isfinite(self.PROGRESS_WEIGHT) or self.PROGRESS_WEIGHT < 0:
+            raise ValueError('progress_weight must be finite and nonnegative')
         if not self.MAX_LAT_ACCEL > 0 or not 0 < self.GRIP_MARGIN <= 1:
             raise ValueError('need max_lat_accel > 0 and 0 < grip_margin <= 1')
         if self.steering_delay_steps >= self.H:
