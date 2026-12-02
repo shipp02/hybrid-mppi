@@ -36,6 +36,17 @@ mppi_node:
     # Where the LiDAR sits ahead of the odom pose [m]. The particle filter pose IS
     # the laser frame, so 0. (A wrong offset shifts every obstacle by that much.)
     lidar_forward_offset: 0.0
+    # Provisional asymmetric obstacle-grid tuning; validate thin hazards before driving.
+    grid_min_hit_range: 0.05
+    grid_spatial_support_enabled: true
+    grid_support_window: 1
+    grid_support_min_neighbors: 1
+    grid_support_base_gap: 0.08
+    grid_support_spacing_scale: 2.0
+    grid_support_max_link: 0.30
+    grid_clear_scans: 3
+    grid_obstacle_hold_s: 0.30
+    grid_max_scan_age_s: 0.20
     # false = JAX on the Jetson GPU. true only for debugging (much slower).
     use_cpu: false
     # RViz/Foxglove debug topics. Off saves a little CPU; they never slow control.

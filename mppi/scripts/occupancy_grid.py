@@ -8,23 +8,14 @@ import jax
 import jax.numpy as jnp
 import numpy as np
 
-# --- 1. Constants & Configuration ---
-
-L_PRIOR = 0.0
-L_OCC = 0.85
-L_FREE = -0.4
-L_MIN, L_MAX = -4.0, 4.0          # clamp so stale evidence can always be overwritten
-OCCUPIED_THRESHOLD = 0.5
-UNKNOWN_IS_OBSTACLE = False        # True = conservative: unobserved cells count as blocked
-
-UNKNOWN, FREE, OCCUPIED = 1, 2, 3  # same values as CellState
+UNKNOWN, FREE, OCCUPIED = 1, 2, 3
 
 
 @dataclass(frozen=True)
 class GridConfig:
     width: float = 3.0
     height: float = 10.0
-    middle: tuple[float, float] = (1.5, 1.0)   # (left, forward) offset of the robot in the window
+    middle: tuple[float, float] = (1.5, 1.0)
     resolution: float = 0.05
     inflation_radius: float = 0.30
     distance_cap: float = 1.0
@@ -32,247 +23,269 @@ class GridConfig:
     angle_max: float = 2.35
     num_beams: int = 180
     lidar_pose: tuple[float, float, float] = (0.0, 0.0, 0.0)
+    min_hit_range: float = 0.05
+    spatial_support_enabled: bool = True
+    support_window: int = 1
+    support_min_neighbors: int = 1
+    support_base_gap: float = 0.08
+    support_spacing_scale: float = 2.0
+    support_max_link: float = 0.30
+    clear_scans: int = 3
+    obstacle_hold_s: float = 0.30
+    max_scan_age_s: float = 0.20
 
-    def __post_init__(self) -> None:
-        if self.width <= 0.0 or self.height <= 0.0 or self.resolution <= 0.0:
-            raise ValueError("width, height, and resolution must be positive")
-        if self.inflation_radius < 0.0 or self.distance_cap <= 0.0:
-            raise ValueError("inflation_radius must be >= 0 and distance_cap > 0")
-        if self.angle_min >= self.angle_max or self.num_beams < 2:
-            raise ValueError("need angle_min < angle_max and num_beams >= 2")
+    def __post_init__(self):
+        values = (self.width, self.height, self.resolution, self.inflation_radius,
+                  self.distance_cap, self.angle_min, self.angle_max, *self.middle,
+                  *self.lidar_pose, self.min_hit_range, self.support_base_gap,
+                  self.support_spacing_scale, self.support_max_link,
+                  self.obstacle_hold_s, self.max_scan_age_s)
+        if not np.isfinite(values).all():
+            raise ValueError('grid configuration must be finite')
+        if min(self.width, self.height, self.resolution, self.distance_cap) <= 0:
+            raise ValueError('grid dimensions, resolution and distance cap must be positive')
+        if self.inflation_radius < 0 or self.angle_min >= self.angle_max or self.num_beams < 2:
+            raise ValueError('invalid inflation or scan geometry')
+        if min(self.min_hit_range, self.support_base_gap, self.support_spacing_scale,
+               self.support_max_link) < 0:
+            raise ValueError('range and support gaps must be nonnegative')
+        if not 0 < self.max_scan_age_s <= self.obstacle_hold_s:
+            raise ValueError('require 0 < max_scan_age_s <= obstacle_hold_s')
+        if not isinstance(self.clear_scans, int) or not 1 <= self.clear_scans < np.iinfo(np.int32).max:
+            raise ValueError('clear_scans must fit a positive int32 counter')
+        if (not isinstance(self.support_window, int) or
+                not isinstance(self.support_min_neighbors, int) or
+                (self.spatial_support_enabled and not
+                 1 <= self.support_min_neighbors <= 2 * self.support_window)):
+            raise ValueError('invalid spatial support window or neighbor count')
 
     @property
-    def shape(self) -> tuple[int, int]:
-        return (int(np.ceil(self.height / self.resolution)), int(np.ceil(self.width / self.resolution)))
+    def shape(self):
+        return (int(np.ceil(self.height / self.resolution)),
+                int(np.ceil(self.width / self.resolution)))
 
     @property
-    def max_ray(self) -> float:
-        return float(np.hypot(self.width, self.height))
-
-
-class GridState(NamedTuple):
-    log_odds: jax.Array
-    free_distance: jax.Array
-
-
-# --- 2. Pure NumPy Cached Helpers ---
-
-@functools.lru_cache(maxsize=None)
-def _distance_stencil(cfg: GridConfig):
-    r = int(np.ceil(cfg.distance_cap / cfg.resolution))
-    i, j = np.mgrid[-r:r + 1, -r:r + 1]
-    dists = np.hypot(i, j) * cfg.resolution
-    mask = dists <= (cfg.distance_cap + 1e-5)
-    return i[mask], j[mask], dists[mask]
+    def angle_increment(self):
+        return (self.angle_max - self.angle_min) / (self.num_beams - 1)
 
 
 @functools.lru_cache(maxsize=None)
-def _polar(cfg: GridConfig):
-    rows_n, cols_n = cfg.shape
-    forward = (np.arange(rows_n) + 0.5) * cfg.resolution - cfg.middle[1]
-    left = (np.arange(cols_n) + 0.5) * cfg.resolution - cfg.middle[0]
-    f, l = np.meshgrid(forward, left, indexing="ij")
-    sensor_forward, sensor_left, sensor_yaw = cfg.lidar_pose
-    df, dl = f - sensor_forward, l - sensor_left
-    c, s = np.cos(sensor_yaw), np.sin(sensor_yaw)
+def _axes(shape, resolution, middle):
+    return ((np.arange(shape[0], dtype=np.float32) + .5) * resolution - middle[1],
+            (np.arange(shape[1], dtype=np.float32) + .5) * resolution - middle[0])
+
+
+@functools.lru_cache(maxsize=None)
+def _polar(shape, resolution, middle, lidar_pose, angle_min, angle_increment, num_beams):
+    forward, left = _axes(shape, resolution, middle)
+    df, dl = forward[:, None] - lidar_pose[0], left[None, :] - lidar_pose[1]
+    c, s = np.cos(lidar_pose[2]), np.sin(lidar_pose[2])
     f, l = c * df + s * dl, -s * df + c * dl
-    inc = (cfg.angle_max - cfg.angle_min) / (cfg.num_beams - 1)
-    beam = np.rint((np.arctan2(l, f) - cfg.angle_min) / inc).astype(int)
-    in_fov = (beam >= 0) & (beam < cfg.num_beams)
-    return np.hypot(f, l), np.clip(beam, 0, cfg.num_beams - 1), in_fov
-
-
-# --- 3. JIT-Compiled Update Function ---
-
-@functools.partial(jax.jit, static_argnums=0)
-def update_grid(cfg: GridConfig, rolled_log_odds: jax.Array, ranges: jax.Array) -> GridState:
-    rows_n, cols_n = cfg.shape
-
-    cell_range_np, beam_np, in_fov_np = _polar(cfg)
-    cell_range = jnp.asarray(cell_range_np)
-    beam = jnp.asarray(beam_np)
-    in_fov = jnp.asarray(in_fov_np)
-
-    ranges = jnp.asarray(ranges, dtype=jnp.result_type(float))
-    valid = jnp.isfinite(ranges) & (ranges > 0.0)
-    safe = jnp.where(valid, ranges, 0.0)
-
-    hit = in_fov & valid[beam] & (jnp.abs(cell_range - safe[beam]) < cfg.resolution)
-    free = in_fov & valid[beam] & (cell_range < safe[beam] - cfg.resolution / 2.0)
-
-    sensor_delta = jnp.where(hit, L_OCC - L_PRIOR, 0.0)
-    sensor_delta = jnp.where(free, L_FREE - L_PRIOR, sensor_delta)
-
-    # Bayesian fusion, clamped so cells can always change their minds
-    new_log_odds = jnp.clip(rolled_log_odds + sensor_delta, L_MIN, L_MAX)
-
-    obstacle_mask = new_log_odds >= OCCUPIED_THRESHOLD
-    if UNKNOWN_IS_OBSTACLE:
-        obstacle_mask = obstacle_mask | (new_log_odds == L_PRIOR)
-
-    s_rows, s_cols, s_dists = _distance_stencil(cfg)
-    stencil_rows = jnp.asarray(s_rows)
-    stencil_cols = jnp.asarray(s_cols)
-    stencil_dists = jnp.asarray(s_dists)
-
-    y_coords, x_coords = jnp.indices((rows_n, cols_n))
-
-    @jax.vmap
-    def compute_cell_distance(r, c):
-        nbr_r = jnp.clip(r + stencil_rows, 0, rows_n - 1)
-        nbr_c = jnp.clip(c + stencil_cols, 0, cols_n - 1)
-        has_obstacle = obstacle_mask[nbr_r, nbr_c]
-        effective_dists = jnp.where(has_obstacle, stencil_dists, cfg.distance_cap)
-        return jnp.min(effective_dists)
-
-    free_distance = compute_cell_distance(y_coords.ravel(), x_coords.ravel()).reshape(rows_n, cols_n)
-    return GridState(log_odds=new_log_odds, free_distance=free_distance)
-
-
-WARP_METHOD = "scipy"   # "bilinear" (manual), "nearest" (manual), or "scipy" (jax.scipy.ndimage)
+    beam = np.rint((np.arctan2(l, f) - angle_min) / angle_increment).astype(np.int32)
+    return (np.hypot(f, l).astype(np.float32), np.clip(beam, 0, num_beams - 1),
+            (beam >= 0) & (beam < num_beams))
 
 
 @functools.lru_cache(maxsize=None)
-def _cell_centers(cfg: GridConfig):
-    """Cell-centre coordinates (forward, left) in the robot frame, as NumPy arrays."""
-    rows_n, cols_n = cfg.shape
-    forward = (np.arange(rows_n) + 0.5) * cfg.resolution - cfg.middle[1]
-    left = (np.arange(cols_n) + 0.5) * cfg.resolution - cfg.middle[0]
-    return np.meshgrid(forward, left, indexing="ij")
+def _distance_stencil(resolution, distance_cap):
+    radius = int(np.ceil(distance_cap / resolution))
+    row, col = np.mgrid[-radius:radius + 1, -radius:radius + 1]
+    distance = np.hypot(row, col) * resolution
+    inside = distance <= distance_cap
+    return row[inside].astype(np.int32), col[inside].astype(np.int32), distance[inside].astype(np.float32)
 
 
-@functools.partial(jax.jit, static_argnums=(0, 5))
-def warp_grid(cfg: GridConfig, log_odds, t_fwd, t_left, dyaw, method: str = "bilinear"):
-    """
-    Re-express the grid in the new robot frame (inverse warp).
-
-    (t_fwd, t_left, dyaw) is the NEW pose expressed in the OLD robot frame.
-    For every new cell centre p_new we find where it was in the old grid:
-        p_old = R(dyaw) @ p_new + t
-    and sample the old grid there. Cells that fall outside the old grid become unknown.
-    All three motion inputs are traced values, so arbitrary motion never re-triggers compilation.
-    """
-    rows_n, cols_n = cfg.shape
-    f_new, l_new = (jnp.asarray(a) for a in _cell_centers(cfg))
-    c, s = jnp.cos(dyaw), jnp.sin(dyaw)
-    f_old = c * f_new - s * l_new + t_fwd
-    l_old = s * f_new + c * l_new + t_left
-
-    # metres -> fractional (row, col) index into the old grid
-    r = (f_old + cfg.middle[1]) / cfg.resolution - 0.5
-    q = (l_old + cfg.middle[0]) / cfg.resolution - 0.5
-
-    if method == "scipy":
-        return jax.scipy.ndimage.map_coordinates(log_odds, [r, q], order=1, mode="constant", cval=L_PRIOR)
-
-    def at(ri, ci):
-        ok = (ri >= 0) & (ri < rows_n) & (ci >= 0) & (ci < cols_n)
-        return jnp.where(ok, log_odds[jnp.clip(ri, 0, rows_n - 1), jnp.clip(ci, 0, cols_n - 1)], L_PRIOR)
-
-    if method == "nearest":
-        return at(jnp.rint(r).astype(jnp.int32), jnp.rint(q).astype(jnp.int32))
-
-    r0, c0 = jnp.floor(r), jnp.floor(q)
-    fr, fc = r - r0, q - c0
-    r0, c0 = r0.astype(jnp.int32), c0.astype(jnp.int32)
-    return ((1 - fr) * (1 - fc) * at(r0, c0) + (1 - fr) * fc * at(r0, c0 + 1)
-            + fr * (1 - fc) * at(r0 + 1, c0) + fr * fc * at(r0 + 1, c0 + 1))
+def classify_ranges(ranges, range_min, range_max, config):
+    valid = (jnp.isfinite(ranges) & (ranges > 0) &
+             (ranges >= jnp.maximum(range_min, config.min_hit_range)) & (ranges <= range_max))
+    return jnp.where(valid, ranges, 0), valid
 
 
-def relative_pose(prev_pos, prev_yaw, pos, yaw):
-    """New pose expressed in the previous robot frame (float64 NumPy, so no precision loss)."""
-    dx, dy = pos[0] - prev_pos[0], pos[1] - prev_pos[1]
-    t_fwd = np.cos(prev_yaw) * dx + np.sin(prev_yaw) * dy
-    t_left = -np.sin(prev_yaw) * dx + np.cos(prev_yaw) * dy
-    d = yaw - prev_yaw
-    return t_fwd, t_left, float(np.arctan2(np.sin(d), np.cos(d)))
+def supported_returns(ranges, valid, config):
+    if not config.spatial_support_enabled:
+        return valid
+    index = jnp.arange(config.num_beams)
+    count = jnp.zeros(config.num_beams, dtype=jnp.int32)
+    for offset in range(-config.support_window, config.support_window + 1):
+        if offset == 0:
+            continue
+        neighbor = index + offset
+        inside = (neighbor >= 0) & (neighbor < config.num_beams)
+        neighbor = jnp.clip(neighbor, 0, config.num_beams - 1)
+        other = ranges[neighbor]
+        angle = abs(offset) * config.angle_increment
+        separation = jnp.maximum(ranges**2 + other**2 - 2 * ranges * other * np.cos(angle), 0)
+        gap = jnp.minimum(config.support_max_link,
+                          config.support_base_gap + config.support_spacing_scale * jnp.minimum(ranges, other) * angle)
+        count += valid & inside & valid[neighbor] & (separation <= gap**2)
+    return valid & (count >= config.support_min_neighbors)
 
 
-@functools.partial(
-    jax.tree_util.register_dataclass,
-    data_fields=("log_odds", "free_distance", "pose", "has_pose"),
-    meta_fields=("spec",),
-)
+def project_scan(ranges, valid, supported, config):
+    radius, beam, in_fov = (jnp.asarray(a) for a in _polar(
+        config.shape, config.resolution, config.middle, config.lidar_pose,
+        config.angle_min, config.angle_increment, config.num_beams))
+    observed = in_fov & valid[beam]
+    raw_hit = observed & (jnp.abs(radius - ranges[beam]) < config.resolution)
+    hit = raw_hit & supported[beam]
+    free = observed & (radius < ranges[beam] - config.resolution / 2) & ~raw_hit
+    return hit, free
+
+
+def capped_distance(active, config):
+    """Exact capped stencil, vmap backend; outside-grid neighbors are absent."""
+    dr, dc, distance = (jnp.asarray(a) for a in _distance_stencil(config.resolution, config.distance_cap))
+    rows, cols = config.shape
+    def cell(row, col):
+        nr, nc = row + dr, col + dc
+        inside = (nr >= 0) & (nr < rows) & (nc >= 0) & (nc < cols)
+        hits = inside & active[jnp.clip(nr, 0, rows - 1), jnp.clip(nc, 0, cols - 1)]
+        return jnp.min(jnp.where(hits, distance, config.distance_cap))
+    row, col = jnp.indices(config.shape)
+    return jax.vmap(cell)(row.ravel(), col.ravel()).reshape(config.shape)
+
+
+def _aligned_history(grid, pose):
+    """Nearest inverse warp, shared indices for lifetimes and counters."""
+    forward, left = (jnp.asarray(a) for a in _axes(grid.spec.shape, grid.spec.resolution, grid.spec.middle))
+    dx, dy = pose[0] - grid.pose[0], pose[1] - grid.pose[1]
+    c, s = jnp.cos(grid.pose[2]), jnp.sin(grid.pose[2])
+    tf, tl = c * dx + s * dy, -s * dx + c * dy
+    c, s = jnp.cos(pose[2] - grid.pose[2]), jnp.sin(pose[2] - grid.pose[2])
+    old_f = c * forward[:, None] - s * left[None, :] + tf
+    old_l = s * forward[:, None] + c * left[None, :] + tl
+    row = jnp.rint((old_f + grid.spec.middle[1]) / grid.spec.resolution - .5).astype(jnp.int32)
+    col = jnp.rint((old_l + grid.spec.middle[0]) / grid.spec.resolution - .5).astype(jnp.int32)
+    rows, cols = grid.spec.shape
+    inside = grid.has_pose & (row >= 0) & (row < rows) & (col >= 0) & (col < cols)
+    row, col = jnp.clip(row, 0, rows - 1), jnp.clip(col, 0, cols - 1)
+    return (jnp.where(inside, grid.remaining_hold_s[row, col], 0),
+            jnp.where(inside, grid.clear_count[row, col], 0))
+
+
+def apply_obstacle_evidence(hold, count, hit, free, age_s, config):
+    count = jnp.where((hold > 0) & free & ~hit, jnp.minimum(count + 1, config.clear_scans), 0)
+    hold = jnp.where(count >= config.clear_scans, 0, hold)
+    hold = jnp.where(hit, jnp.maximum(config.obstacle_hold_s - age_s, 0), hold)
+    count = jnp.where(hit | (hold <= 0), 0, count)
+    return hold, count
+
+
+def integrate_new_scan(grid, ranges, range_min, range_max, pose, scan_id, age_s):
+    hold, count = _aligned_history(grid, pose)
+    safe, valid = classify_ranges(ranges, range_min, range_max, grid.spec)
+    supported = supported_returns(safe, valid, grid.spec)
+    hit, free = project_scan(safe, valid, supported, grid.spec)
+    hold, count = apply_obstacle_evidence(hold, count, hit, free, age_s, grid.spec)
+    return replace(grid, remaining_hold_s=hold, clear_count=count, visible_free=free,
+                   pose=pose, has_pose=jnp.bool_(True), last_scan_id=scan_id)
+
+
+class GridObservation(NamedTuple):
+    ranges: jax.Array
+    range_min: jax.Array
+    range_max: jax.Array
+    pose: jax.Array
+    scan_id: jax.Array
+    age_s: jax.Array
+    elapsed_s: jax.Array
+    reset: jax.Array
+
+
+@functools.partial(jax.tree_util.register_dataclass,
+    data_fields=('remaining_hold_s', 'clear_count', 'visible_free', 'free_distance',
+                 'pose', 'has_pose', 'last_scan_id'), meta_fields=('spec',))
 @dataclass(frozen=True, eq=False)
 class OccupancyGrid:
-    """Immutable controller-facing grid; arrays remain dynamic PyTree leaves.
-
-    Frame: +forward, +left. Arrays use [forward, left] indexing.
-    Supply pose to from_scan() to motion-compensate accumulated evidence.
-    """
-
+    """Immutable scan-anchored obstacle history. UNKNOWN remains nonblocking."""
     spec: GridConfig
-    log_odds: jax.Array
+    remaining_hold_s: jax.Array
+    clear_count: jax.Array
+    visible_free: jax.Array
     free_distance: jax.Array
     pose: jax.Array
     has_pose: jax.Array
+    last_scan_id: jax.Array
 
     @classmethod
-    def create(cls, *, lidar_pose=(0.0, 0.0, 0.0), **settings):
-        """Prepare fixed sensor geometry and initialize an unknown grid."""
+    def create(cls, *, lidar_pose=(0., 0., 0.), **settings):
         spec = GridConfig(lidar_pose=tuple(lidar_pose), **settings)
-        return cls(
-            spec=spec,
-            log_odds=jnp.full(spec.shape, L_PRIOR, dtype=jnp.float32),
-            free_distance=jnp.full(spec.shape, spec.distance_cap, dtype=jnp.float32),
-            pose=jnp.zeros(3, dtype=jnp.float32),
-            has_pose=jnp.bool_(False),
-        )
+        return cls(spec, jnp.zeros(spec.shape, jnp.float32), jnp.zeros(spec.shape, jnp.int32),
+                   jnp.zeros(spec.shape, jnp.bool_), jnp.full(spec.shape, spec.distance_cap, jnp.float32),
+                   jnp.zeros(3, jnp.float32), jnp.bool_(False), jnp.int32(-1))
 
     @property
     def cells(self):
-        """Expose replay-compatible categories for ROS publication."""
-        cells = jnp.full(self.spec.shape, UNKNOWN, dtype=jnp.uint8)
-        cells = jnp.where(self.log_odds < L_PRIOR, jnp.uint8(FREE), cells)
-        return jnp.where(self.log_odds >= OCCUPIED_THRESHOLD, jnp.uint8(OCCUPIED), cells)
+        return jnp.where(self.remaining_hold_s > 0, jnp.uint8(OCCUPIED),
+                         jnp.where(self.visible_free, jnp.uint8(FREE), jnp.uint8(UNKNOWN)))
 
-    def _prior_for_scan(self, pose, reset):
-        """Align previous evidence with the current vehicle frame."""
-        if pose is None:
-            return jnp.where(reset, L_PRIOR, self.log_odds)
-        dx, dy = pose[0] - self.pose[0], pose[1] - self.pose[1]
-        c, s = jnp.cos(self.pose[2]), jnp.sin(self.pose[2])
-        rolled = warp_grid(
-            self.spec, self.log_odds, c * dx + s * dy, -s * dx + c * dy,
-            pose[2] - self.pose[2], method=WARP_METHOD)
-        return jnp.where(reset | ~self.has_pose, L_PRIOR, rolled)
+    def _age_and_reset(self, elapsed_s, reset):
+        hold = jnp.where(reset, 0, jnp.maximum(self.remaining_hold_s - elapsed_s, 0))
+        return replace(self, remaining_hold_s=hold,
+                       clear_count=jnp.where(hold > 0, self.clear_count, 0),
+                       visible_free=self.visible_free & ~reset,
+                       has_pose=self.has_pose & ~reset,
+                       last_scan_id=jnp.where(reset, jnp.int32(-1), self.last_scan_id))
 
     @jax.jit
-    def from_scan(self, ranges, range_max=jnp.inf, *, pose=None, reset=False):
-        """Fuse a scan, optionally warping history or resetting after a pose jump.
+    def from_scan(self, ranges, range_max=jnp.inf, *, range_min=0., pose=None,
+                  scan_id=None, age_s=0., elapsed_s=0., reset=False):
+        """Age every tick; integrate evidence only for a strictly newer scan ID.
 
-        range_max is retained for controller API compatibility; scan validity
-        and no-return behavior belong to update_grid().
+        Offline callers omitting scan_id declare each call a distinct scan.
+        Production must supply scan identity, scan-associated pose and timing.
         """
-        ranges = jnp.asarray(ranges, dtype=jnp.result_type(float))
+        observation = self._prepare_observation(
+            ranges, range_min, range_max, pose, scan_id, age_s, elapsed_s, reset)
+        aged = self._age_and_reset(observation.elapsed_s, observation.reset)
+        updated = aged._integrate_if_new(observation)
+        return self._refresh_collision_field(updated, observation)
+
+    def _prepare_observation(self, ranges, range_min, range_max, pose, scan_id, age_s, elapsed_s, reset):
+        ranges = jnp.asarray(ranges, jnp.float32)
         if ranges.shape != (self.spec.num_beams,):
-            raise ValueError(f"expected ({self.spec.num_beams},) LiDAR ranges, received {ranges.shape}")
-        prior = self._prior_for_scan(pose, reset)
-        state = update_grid(self.spec, prior, ranges)
-        return replace(
-            self, log_odds=state.log_odds, free_distance=state.free_distance,
-            pose=self.pose if pose is None else jnp.asarray(pose),
-            has_pose=jnp.bool_(pose is not None),
-        )
+            raise ValueError(f'expected ({self.spec.num_beams},) ranges, received {ranges.shape}')
+        return GridObservation(
+            ranges, jnp.asarray(range_min, jnp.float32), jnp.asarray(range_max, jnp.float32),
+            self.pose if pose is None else jnp.asarray(pose, jnp.float32),
+            self.last_scan_id + 1 if scan_id is None else jnp.asarray(scan_id, jnp.int32),
+            jnp.asarray(age_s, jnp.float32), jnp.asarray(elapsed_s, jnp.float32),
+            jnp.asarray(reset, jnp.bool_))
+
+    def _integrate_if_new(self, observation):
+        return jax.lax.cond(observation.scan_id > self.last_scan_id,
+            lambda g: integrate_new_scan(g, observation.ranges, observation.range_min,
+                observation.range_max, observation.pose, observation.scan_id, observation.age_s),
+            lambda g: g, self)
+
+    def _refresh_collision_field(self, updated, observation):
+        changed = ((observation.scan_id > self.last_scan_id) | observation.reset |
+                   jnp.any((updated.remaining_hold_s > 0) != (self.remaining_hold_s > 0)))
+        distance = jax.lax.cond(changed,
+            lambda _: capped_distance(updated.remaining_hold_s > 0, self.spec),
+            lambda _: self.free_distance, operand=None)
+        return replace(updated, free_distance=distance)
+
+    def world_to_grid(self, pos):
+        dx, dy = pos[:, 0] - self.pose[0], pos[:, 1] - self.pose[1]
+        c, s = jnp.cos(self.pose[2]), jnp.sin(self.pose[2])
+        return pos.at[:, 0].set(c * dx + s * dy).at[:, 1].set(-s * dx + c * dy)
+
+    def world_to_grid(self, pos):
+        """Transform world poses into the last integrated scan frame."""
+        dx, dy = pos[:, 0] - self.pose[0], pos[:, 1] - self.pose[1]
+        c, s = jnp.cos(self.pose[2]), jnp.sin(self.pose[2])
+        return pos.at[:, 0].set(c * dx + s * dy).at[:, 1].set(-s * dx + c * dy)
 
     def _indices(self, pos):
-        """Map batched vehicle-frame poses to nearest in-grid cells."""
-        row = jnp.floor((pos[:, 0] + self.spec.middle[1]) / self.spec.resolution).astype(int)
-        col = jnp.floor((pos[:, 1] + self.spec.middle[0]) / self.spec.resolution).astype(int)
-        rows_n, cols_n = self.spec.shape
-        return jnp.clip(row, 0, rows_n - 1), jnp.clip(col, 0, cols_n - 1)
+        row = jnp.floor((pos[:, 0] + self.spec.middle[1]) / self.spec.resolution).astype(jnp.int32)
+        col = jnp.floor((pos[:, 1] + self.spec.middle[0]) / self.spec.resolution).astype(jnp.int32)
+        return jnp.clip(row, 0, self.spec.shape[0] - 1), jnp.clip(col, 0, self.spec.shape[1] - 1)
 
-    def is_free(self, pos: jax.Array) -> jax.Array:
-        """Check occupancy and inflated clearance; out-of-grid queries clip."""
+    def is_free(self, pos):
         row, col = self._indices(pos)
-        values = self.log_odds[row, col]
-        blocked = values >= OCCUPIED_THRESHOLD
-        if UNKNOWN_IS_OBSTACLE:
-            blocked = blocked | (values == L_PRIOR)
-        return ~blocked & (self.free_distance[row, col] >= self.spec.inflation_radius)
+        return (self.remaining_hold_s[row, col] <= 0) & (self.free_distance[row, col] >= self.spec.inflation_radius)
 
-    def clearance(self, pos: jax.Array) -> jax.Array:
-        """Query capped clearance; out-of-grid poses use nearest edge cell."""
+    def clearance(self, pos):
         row, col = self._indices(pos)
         return self.free_distance[row, col]
-
