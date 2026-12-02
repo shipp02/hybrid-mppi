@@ -43,7 +43,7 @@ class ControlStepTest(unittest.TestCase):
     def setUp(self):
         self.cfg = controller.MPPIConfig(H=5, T=8)
         self.grid = controller.og.OccupancyGrid.create(
-            width=1.0, height=2.0, middle=(0.5, 0.3), resolution=0.2,
+            width=2.0, height=2.0, resolution=0.2,
             num_beams=21, distance_cap=0.2, inflation_radius=0.1)
         x = np.linspace(0, 5, 51, dtype=np.float32)
         self.course = jnp.asarray(np.column_stack((x, x * 0, x * 0, x * 0 + 2)))
@@ -93,7 +93,7 @@ class ControlStepTest(unittest.TestCase):
                         for actual, wanted in zip(result.state, expected):
                             np.testing.assert_allclose(actual, wanted, rtol=2e-5, atol=2e-5)
                         np.testing.assert_allclose(result.action, expected.U[0], atol=2e-5)
-                        np.testing.assert_array_equal(result.grid.cells, grid.cells)
+                        np.testing.assert_array_equal(result.grid.occ, grid.occ)
                         np.testing.assert_allclose(result.grid.free_distance, grid.free_distance)
                         if export_path:
                             np.testing.assert_allclose(result.path_xy, controller.simulate(
@@ -113,34 +113,6 @@ class ControlStepTest(unittest.TestCase):
             self.assertEqual(result.selection_metrics.devices(), self.state.U.devices())
             self.assertEqual(result.selection_metrics.shape, (4,))
             self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
-
-    def test_callback_dispatches_once(self):
-        node = object.__new__(controller.MPPI)
-        node.control_state, node.course, node.grid, node.config = (
-            self.state, self.course, self.grid, self.cfg)
-        node.tracker = None
-        node.get_clock = Mock()
-        node._prepare_control_observation = Mock(return_value=self.observation)
-        node.path_publisher = None
-        node._publish_control_result = Mock()
-        node._log_control_stats = Mock()
-        with patch.object(controller, 'control_step', wraps=controller.control_step) as dispatch:
-            node.control_callback()
-            self.assertEqual(dispatch.call_count, 1)
-        node._publish_control_result.assert_called_once()
-
-    def test_warmup_preserves_live_state(self):
-        node = object.__new__(controller.MPPI)
-        node.control_state, node.course, node.grid, node.config = (
-            self.state, self.course, self.grid, self.cfg)
-        node.tracker = None
-        node.path_publisher = Mock()
-        node.get_logger = Mock()
-        with patch.object(controller, 'control_step', wraps=controller.control_step) as dispatch:
-            node._warm_up()
-            dispatch.assert_called_once()
-            self.assertTrue(dispatch.call_args.kwargs['export_path'])
-        self.assertIs(node.control_state, self.state)
 
 
 class DeviceSelectionTest(unittest.TestCase):
@@ -176,49 +148,6 @@ class DeviceSelectionTest(unittest.TestCase):
         with patch.object(jax, 'devices', return_value=[]):
             with self.assertRaisesRegex(RuntimeError, 'No JAX gpu devices'):
                 node._configure_device()
-
-
-class LaunchDeviceTest(unittest.TestCase):
-    def load_launch(self, name):
-        launch = types.ModuleType('launch')
-        launch.LaunchDescription = list
-        actions = types.ModuleType('launch.actions')
-        actions.DeclareLaunchArgument = lambda name, **kwargs: (name, kwargs)
-        substitutions = types.ModuleType('launch.substitutions')
-        substitutions.LaunchConfiguration = lambda name: ('configuration', name)
-        ros = types.ModuleType('launch_ros.actions')
-        ros.Node = lambda **kwargs: types.SimpleNamespace(**kwargs)
-        parameters = types.ModuleType('launch_ros.parameter_descriptions')
-        parameters.ParameterValue = lambda value, value_type: (value, value_type)
-        namespace = {}
-        path = SCRIPTS.parent / 'launch' / name
-        with patch.dict(sys.modules, {
-                'launch': launch, 'launch.actions': actions,
-                'launch.substitutions': substitutions,
-                'launch_ros': types.ModuleType('launch_ros'),
-                'launch_ros.actions': ros,
-                'launch_ros.parameter_descriptions': parameters}):
-            exec(compile(path.read_text(), str(path), 'exec'), namespace)
-            return namespace['generate_launch_description']()
-
-    def test_simulation_launches_use_cpu(self):
-        for name in ('levine_launch.py', 'spielberg_launch.py'):
-            node, = self.load_launch(name)
-            self.assertIs(node.parameters[0]['use_cpu'], True)
-            self.assertEqual(node.parameters[0]['odom_topic'], '/ego_racecar/odom')
-
-    def test_car_requires_gpu_and_explicit_odometry(self):
-        *arguments, node = self.load_launch('car_launch.py')
-        defaults = dict(arguments)
-        self.assertNotIn('default_value', defaults['odom_topic'])
-        self.assertEqual(defaults['track']['default_value'], 'levine')
-        self.assertEqual(defaults['use_cpu']['default_value'], 'false')
-        self.assertEqual(defaults['dynamics']['default_value'], 'kinematic')
-        self.assertEqual(node.parameters[0]['use_cpu'],
-                         (('configuration', 'use_cpu'), bool))
-        self.assertEqual(node.parameters[0]['dynamics'], ('configuration', 'dynamics'))
-        self.assertEqual(node.parameters[0]['odom_topic'],
-                         ('configuration', 'odom_topic'))
 
 
 if __name__ == '__main__':

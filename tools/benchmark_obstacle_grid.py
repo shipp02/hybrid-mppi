@@ -29,11 +29,12 @@ def grid_settings(config):
     import yaml
     params = yaml.safe_load(config.read_text())['mppi_node']['ros__parameters']
     inflation = float(params.get('obstacle_inflation', .22))
-    settings = dict(width=3., height=7., middle=(1.5, 1.), resolution=.05,
-                    inflation_radius=inflation,
+    settings = dict(inflation_radius=inflation,
                     distance_cap=inflation + float(params.get('clearance_range', .25)),
                     lidar_pose=(float(params.get('lidar_forward_offset', 0.)), 0., 0.))
-    settings.update({key[5:]: value for key, value in params.items() if key.startswith('grid_')})
+    for key in ('width', 'height', 'resolution', 'min_hit_range', 'decay', 'hit_inc', 'occ_threshold'):
+        if 'grid_' + key in params:
+            settings[key] = params['grid_' + key]
     return settings
 
 
@@ -51,9 +52,8 @@ def benchmark_inputs(grid, device):
     return common
 
 
-def advance(grid, ranges, pose, range_min, range_max, scan_id, elapsed_s, age_s):
-    return grid.from_scan(ranges, range_max, range_min=range_min, pose=pose,
-                          scan_id=scan_id, elapsed_s=elapsed_s, age_s=age_s)
+def advance(grid, ranges, pose, range_min, range_max, scan_id):
+    return grid.from_scan(ranges, range_max, range_min=range_min, pose=pose, scan_id=scan_id)
 
 
 def time_execution(executable, inputs, warmup, iterations):
@@ -75,7 +75,6 @@ def run_benchmark(args):
     import jaxlib
     import numpy as np
     import occupancy_grid as og
-    from dataclasses import replace
     devices = jax.devices(args.backend)  # GPU failure must never silently use CPU.
     if not devices:
         raise RuntimeError(f'No {args.backend} device available')
@@ -85,7 +84,7 @@ def run_benchmark(args):
                                        angle_min=-float(3 * np.pi / 4), angle_max=float(3 * np.pi / 4))
         common = benchmark_inputs(grid, device)
         scalar = lambda value, dtype: jax.device_put(np.asarray(value, dtype), device)
-        initial = (grid, *common, scalar(1, np.int32), scalar(0., np.float32), scalar(0., np.float32))
+        initial = (grid, *common, scalar(1, np.int32))
         start = time.perf_counter()
         executable = jax.jit(advance).lower(*initial).compile()
         compile_s = time.perf_counter() - start
@@ -93,11 +92,11 @@ def run_benchmark(args):
         occupied = executable(*initial)
         jax.block_until_ready(occupied)
         first_execution_ms = (time.perf_counter() - start) * 1e3
+        moved = (common[0], jax.device_put(np.array([0.15, -0.10, 0.25], np.float32), device),
+                 common[2], common[3])
         cases = {
-            'new_scan': (occupied, *common, scalar(2, np.int32), scalar(.05, np.float32), scalar(.02, np.float32)),
-            'duplicate_unchanged': (occupied, *common, scalar(1, np.int32), scalar(.001, np.float32), scalar(.02, np.float32)),
-            'duplicate_expiry': (replace(occupied, remaining_hold_s=occupied.remaining_hold_s * .01),
-                                 *common, scalar(1, np.int32), scalar(.05, np.float32), scalar(.02, np.float32)),
+            'new_scan': (occupied, *moved, scalar(2, np.int32)),
+            'duplicate_unchanged': (occupied, *common, scalar(1, np.int32)),
         }
         memory_before = device.memory_stats()
         timings = {name: time_execution(executable, inputs, args.warmup, args.iterations)
@@ -114,7 +113,7 @@ def run_benchmark(args):
                 device_memory_before=memory_before, device_memory_after=memory_after,
                 allocator_env={key: os.environ.get(key) for key in
                                ('XLA_PYTHON_CLIENT_PREALLOCATE', 'XLA_PYTHON_CLIENT_MEM_FRACTION', 'XLA_FLAGS')},
-                notes=['Existing vmap exact capped-stencil backend only; no backend selection.',
+                notes=['World-aligned rolling leaky-integrator grid with separable 1D distance transform.',
                        'Resident synthetic inputs; each case repeats fixed input state, not a sensor replay.',
                        'Timers include dispatch and synchronization; exclude input transfer and ROS.',
                        'Device memory stats may be unavailable; allocator peak is not total system RAM.'])

@@ -15,7 +15,7 @@ class PassOnOneSideTest(unittest.TestCase):
     def setUp(self):
         self.cfg = c.MPPIConfig(H=20, T=8)
         grid = c.og.OccupancyGrid.create(
-            width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
+            width=10.0, height=10.0, resolution=0.05, num_beams=811,
             inflation_radius=0.22, distance_cap=0.47)
         ranges = np.full(811, 10.0, np.float32)
         ranges[400:411] = 2.0                       # small object 2 m straight ahead
@@ -30,8 +30,7 @@ class PassOnOneSideTest(unittest.TestCase):
 
     def choose(self, mean, samples, costs):
         X = c.rollout(self.x0, samples, self.cfg)
-        obstacle = jax.vmap(lambda Xs: (~self.grid.is_free(
-            c.trajectory_to_car_frame(Xs[1:], 0.0, 0.0, 0.0))).astype(jnp.float32))(X)
+        obstacle = jax.vmap(lambda Xs: (~self.grid.is_free(Xs[1:])).astype(jnp.float32))(X)
         C = jnp.broadcast_to(jnp.asarray(costs, jnp.float32)[:, None], obstacle.shape) / self.cfg.H
         S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)
         weights = c.mppi_weights(S, self.cfg)

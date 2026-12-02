@@ -1,12 +1,10 @@
 #!/usr/bin/env python3
-"""Scan-once analysis for the three obstacle-entry intervals in the handoff plan."""
+"""Scan-once replay & diagnostic analysis for the world-aligned leaky occupancy grid."""
 import argparse
-from dataclasses import replace
 import json
 from pathlib import Path
 import sys
 
-import jax
 import jax.numpy as jnp
 import numpy as np
 from rosbags.highlevel import AnyReader
@@ -69,151 +67,130 @@ def associate_pose(scan, poses, max_gap):
         return None, True
     delta = following[1:] - previous[1:]
     delta[2] = np.arctan2(np.sin(delta[2]), np.cos(delta[2]))
-    jumped = np.linalg.norm(delta[:2]) > 1. or abs(delta[2]) > 1.
-    if jumped:
-        return None, True  # never interpolate through a localization jump
+    if np.linalg.norm(delta[:2]) > 1. or abs(delta[2]) > 1.:
+        return None, True
     fraction = (stamp - previous[0]) / (following[0] - previous[0])
     return (previous[1:] + fraction * delta).astype(np.float32), False
 
 
-def scan_evidence(scan, spec):
-    safe, valid = og.classify_ranges(jnp.asarray(scan.ranges, jnp.float32), scan.range_min, scan.range_max, spec)
-    supported = og.supported_returns(safe, valid, spec)
-    hit, free = og.project_scan(safe, valid, supported, spec)
-    return tuple(np.asarray(a) for a in (safe, valid, supported, hit, free))
+def scan_endpoints_world(scan, pose, spec):
+    ranges = np.asarray(scan.ranges, dtype=np.float32)
+    angles = spec.angle_min + np.arange(spec.num_beams, dtype=np.float32) * spec.angle_increment
+    min_r = max(float(scan.range_min), spec.min_hit_range)
+    valid = np.isfinite(ranges) & (ranges > 0.) & (ranges >= min_r) & (ranges <= scan.range_max)
+    lp = spec.lidar_pose
+    c, s = np.cos(pose[2]), np.sin(pose[2])
+    sx = pose[0] + c * lp[0] - s * lp[1]
+    sy = pose[1] + s * lp[0] + c * lp[1]
+    theta = pose[2] + lp[2] + angles
+    hx = sx + np.where(valid, ranges, 0.) * np.cos(theta)
+    hy = sy + np.where(valid, ranges, 0.) * np.sin(theta)
+    return valid, ranges, angles, hx, hy
 
 
-def narrow_return_candidates(safe, valid, spec):
-    """1--3-beam coherent runs in forward scene; candidates, not labeled hazards."""
-    angles = spec.angle_min + np.arange(spec.num_beams) * spec.angle_increment
-    candidate = valid & (safe >= .3) & (safe <= 4.) & (np.abs(angles) < np.pi / 3)
-    separation = np.sqrt(np.maximum(safe[:-1]**2 + safe[1:]**2 -
-                                   2 * safe[:-1] * safe[1:] * np.cos(spec.angle_increment), 0))
-    gap = np.minimum(spec.support_max_link,
-                     spec.support_base_gap + spec.support_spacing_scale *
-                     np.minimum(safe[:-1], safe[1:]) * spec.angle_increment)
-    linked = candidate[:-1] & candidate[1:] & (separation <= gap)
-    runs, current = [], []
-    for index in range(spec.num_beams):
-        if current and (not candidate[index] or not linked[index - 1]):
-            if len(current) <= 3:
-                runs.append(current)
-            current = []
-        if candidate[index]:
-            current.append(index)
-    if current and len(current) <= 3:
-        runs.append(current)
-    return runs
-
-
-def band_spans(active, safe, supported, spec):
-    """Radial span of occupied cells within +/-0.5 m of supported endpoints."""
-    radius, beam, in_fov = og._polar(spec.shape, spec.resolution, spec.middle, spec.lidar_pose,
-                                    spec.angle_min, spec.angle_increment, spec.num_beams)
-    residual = radius - safe[beam]
-    selected = active & in_fov & supported[beam] & (np.abs(residual) <= .5)
+def band_spans(active, origin_m, hx, hy, valid, pose, spec):
+    """Radial span of active cells within +/-0.5 m of each valid scan endpoint."""
+    rows, cols = np.nonzero(active)
+    if rows.size == 0 or not valid.any():
+        return []
+    cx = origin_m[0] + (cols + .5) * spec.resolution
+    cy = origin_m[1] + (rows + .5) * spec.resolution
+    dx, dy = cx - pose[0], cy - pose[1]
+    c_r = np.hypot(dx, dy)
+    c_beam = np.rint((np.arctan2(dy, dx) - pose[2] - spec.angle_min) / spec.angle_increment).astype(np.int32)
+    in_fov = (c_beam >= 0) & (c_beam < spec.num_beams)
+    c_beam = c_beam[in_fov]
+    c_r = c_r[in_fov]
+    hits = valid[c_beam]
+    c_beam, c_r = c_beam[hits], c_r[hits]
+    r_hit = np.hypot(hx[c_beam] - pose[0], hy[c_beam] - pose[1])
+    residual = c_r - r_hit
+    keep = np.abs(residual) <= .5
+    if not keep.any():
+        return []
     low, high = np.full(spec.num_beams, np.inf), np.full(spec.num_beams, -np.inf)
-    np.minimum.at(low, beam[selected], residual[selected])
-    np.maximum.at(high, beam[selected], residual[selected])
+    np.minimum.at(low, c_beam[keep], residual[keep])
+    np.maximum.at(high, c_beam[keep], residual[keep])
     observed = np.isfinite(low)
     return (high[observed] - low[observed] + spec.resolution).tolist()
 
 
-@jax.jit
-def aligned_probe_history(previous, first_free, pose):
-    hold, count = og._aligned_history(previous, pose)
-    first, _ = og._aligned_history(replace(previous, remaining_hold_s=first_free), pose)
-    return hold, count, first
+def frame_metrics(scan, pose, grid, time_s):
+    spec = grid.spec
+    valid, ranges, angles, hx, hy = scan_endpoints_world(scan, pose, spec)
+    origin = np.asarray(grid.origin_m)
+    active = np.asarray(grid.occupied)
+    col = np.floor((hx - origin[0]) / spec.resolution).astype(np.int32)
+    row = np.floor((hy - origin[1]) / spec.resolution).astype(np.int32)
+    rows, cols = spec.shape
+    inside = valid & (row >= 0) & (row < rows) & (col >= 0) & (col < cols)
+    hit_mask = np.zeros(spec.shape, dtype=bool)
+    hit_mask[row[inside], col[inside]] = True
 
-
-def disappearance_metrics(previous, grid, first_free, hit, free, time_s, elapsed):
-    hold, count, first = (np.asarray(value) for value in
-                          aligned_probe_history(previous, jnp.asarray(first_free), grid.pose))
-    active = np.asarray(grid.remaining_hold_s) > 0
-    cleared = (hold > elapsed) & free & ~hit & (count + 1 >= grid.spec.clear_scans) & ~active
-    expired = (hold > 0) & (hold <= elapsed) & ~active
-    delay = (time_s - first)[cleared & (first > 0)].tolist()
-    timeout_age = (grid.spec.obstacle_hold_s - hold + elapsed)[expired].tolist()
-    new_count = np.asarray(grid.clear_count)
-    next_first = np.where(new_count == 1, time_s, np.where(new_count > 1, first, 0)).astype(np.float32)
-    return next_first, dict(cleared_cells=int(cleared.sum()), expired_cells=int(expired.sum()),
-                           clearing_delays_s=delay, timeout_ages_s=timeout_age)
-
-
-def frame_metrics(scan, grid, time_s):
-    safe, valid, supported, hit, free = scan_evidence(scan, grid.spec)
-    active = np.asarray(grid.remaining_hold_s) > 0
-    candidates = narrow_return_candidates(safe, valid, grid.spec)
-    angles = grid.spec.angle_min + np.arange(grid.spec.num_beams) * grid.spec.angle_increment
-    forward, left = safe * np.cos(angles), safe * np.sin(angles)
-    # This ROI is a reproducible diagnostic, not an object identity annotation.
+    c_r = np.where(valid, ranges, 0.)
+    forward, left = c_r * np.cos(angles), c_r * np.sin(angles)
     corridor = valid & (forward >= .3) & (forward <= 3.) & (np.abs(left) < .4)
-    return dict(time_s=time_s, occupied_cells=int(active.sum()),
-                current_hit_cells=int(hit.sum()), retained_without_current_hit=int((active & ~hit).sum()),
-                raw_corridor_beams=int(corridor.sum()), supported_corridor_beams=int((corridor & supported).sum()),
-                narrow_candidates=len(candidates),
-                fully_rejected_candidates=sum(not supported[run].any() for run in candidates),
-                candidate_ranges_m=[float(np.min(safe[run])) for run in candidates if not supported[run].any()],
-                band_spans_m=band_spans(active, safe, supported, grid.spec),
-                current_scan_band_spans_m=band_spans(hit, safe, supported, grid.spec),
-                first_hit_missing_cells=int((hit & ~active).sum()))
+    return dict(
+        time_s=time_s,
+        occupied_cells=int(active.sum()),
+        current_hit_cells=int(hit_mask.sum()),
+        retained_without_current_hit=int((active & ~hit_mask).sum()),
+        raw_corridor_beams=int(corridor.sum()),
+        band_spans_m=band_spans(active, origin, hx, hy, valid, pose, spec),
+        current_scan_band_spans_m=band_spans(hit_mask, origin, hx, hy, valid, pose, spec),
+        hit_cells_missing=int((hit_mask & ~active).sum()),
+    )
 
 
 def summarize(rows):
     spans = [span for row in rows for span in row['band_spans_m']]
     current_spans = [v for row in rows for v in row['current_scan_band_spans_m']]
-    clearing = [v for row in rows for v in row.get('clearing_delays_s', [])]
-    expiry = [v for row in rows for v in row.get('timeout_ages_s', [])]
     def percentiles(values):
         return [float(v) for v in np.percentile(values, [50, 95, 100])] if values else []
     def first(key):
         return next((row['time_s'] for row in rows if row[key]), None)
-    return dict(scans=len(rows),
-                positively_cleared_cell_observations=sum(r.get('cleared_cells', 0) for r in rows),
-                expired_cell_observations=sum(r.get('expired_cells', 0) for r in rows),
-                clearing_delay_from_first_free_median_p95_max_s=percentiles(clearing),
-                expiry_age_since_last_hit_median_p95_max_s=percentiles(expiry),
-                current_scan_band_median_p95_max_m=percentiles(current_spans), first_raw_corridor_s=first('raw_corridor_beams'),
-                first_supported_corridor_s=first('supported_corridor_beams'),
-                first_occupied_anywhere_s=first('occupied_cells'),
-                occupied_min_max=[min(r['occupied_cells'] for r in rows), max(r['occupied_cells'] for r in rows)] if rows else [],
-                retained_without_current_hit_mean=float(np.mean([r['retained_without_current_hit'] for r in rows])) if rows else None,
-                narrow_candidate_observations=sum(r['narrow_candidates'] for r in rows),
-                fully_rejected_candidate_observations=sum(r['fully_rejected_candidates'] for r in rows),
-                rejected_candidate_ranges_m=[v for r in rows for v in r['candidate_ranges_m']],
-                band_span_median_p95_max_m=[float(np.median(spans)), float(np.percentile(spans, 95)), float(max(spans))] if spans else [],
-                supported_hit_cells_missing=sum(r['first_hit_missing_cells'] for r in rows))
+    return dict(
+        scans=len(rows),
+        current_scan_band_median_p95_max_m=percentiles(current_spans),
+        first_raw_corridor_s=first('raw_corridor_beams'),
+        first_occupied_anywhere_s=first('occupied_cells'),
+        occupied_min_max=[min(r['occupied_cells'] for r in rows), max(r['occupied_cells'] for r in rows)] if rows else [],
+        retained_without_current_hit_mean=float(np.mean([r['retained_without_current_hit'] for r in rows])) if rows else None,
+        band_span_median_p95_max_m=percentiles(spans),
+        hit_cells_missing=sum(r['hit_cells_missing'] for r in rows),
+    )
 
 
-def save_snapshot(directory, event, support, scan, grid, time_s):
+def save_snapshot(directory, event, scan, pose, grid, time_s):
     import matplotlib
     matplotlib.use('Agg')
     import matplotlib.pyplot as plt
-    safe, valid, supported, _, _ = scan_evidence(scan, grid.spec)
-    angles = grid.spec.angle_min + np.arange(grid.spec.num_beams) * grid.spec.angle_increment
-    fig, axis = plt.subplots(figsize=(6, 9))
-    extent = [-grid.spec.middle[0], grid.spec.width - grid.spec.middle[0],
-              -grid.spec.middle[1], grid.spec.height - grid.spec.middle[1]]
-    axis.imshow(np.asarray(grid.remaining_hold_s) > 0, origin='lower', extent=extent,
-                cmap='Greys', vmin=0, vmax=1, alpha=.6)
-    for mask, color, label in [(valid & supported, 'green', 'supported endpoint'),
-                               (valid & ~supported, 'red', 'unsupported endpoint')]:
-        axis.scatter((safe * np.sin(angles))[mask], (safe * np.cos(angles))[mask], s=5, c=color, label=label)
-    axis.set(xlim=(-1.5, 1.5), ylim=(-1, 6), xlabel='left [m]', ylabel='forward [m]',
-             title=f'{time_s:.3f} s from bag start; support={support}')
-    axis.legend(loc='upper right'); fig.tight_layout()
+    spec = grid.spec
+    valid, _, _, hx, hy = scan_endpoints_world(scan, pose, spec)
+    origin = np.asarray(grid.origin_m)
+    fig, axis = plt.subplots(figsize=(7, 7))
+    extent = [origin[0], origin[0] + spec.width, origin[1], origin[1] + spec.height]
+    axis.imshow(np.asarray(grid.occ), origin='lower', extent=extent,
+                cmap='Greys', vmin=0, vmax=1, alpha=.7)
+    axis.scatter(hx[valid], hy[valid], s=4, c='lime', label='scan endpoints')
+    axis.plot(pose[0], pose[1], 'ro', markersize=5, label='car pose')
+    axis.set(xlim=(pose[0] - 4.0, pose[0] + 4.0), ylim=(pose[1] - 4.0, pose[1] + 4.0),
+             xlabel='world x [m]', ylabel='world y [m]',
+             title=f'{time_s:.3f} s from bag start; leaky rolling grid')
+    axis.set_aspect('equal')
+    axis.legend(loc='upper right')
+    fig.tight_layout()
     directory.mkdir(parents=True, exist_ok=True)
-    fig.savefig(directory / f'event-{event:.2f}-support-{support}.png', dpi=150)
+    fig.savefig(directory / f'event-{event:.2f}-rolling.png', dpi=150)
     plt.close(fig)
 
 
-def replay(args, scans, poses, origin, support):
+def replay(args, scans, poses, origin):
     grid, geometry, last_stamp, reset = None, None, None, False
     rows = {event: [] for event in args.events}
     snapshots = {}
     skipped_pose = duplicate = 0
-    first_free = None
-    for sequence, (scan, received) in enumerate(scans):
+    for sequence, (scan, _) in enumerate(scans):
         stamp = stamp_ns(scan.header.stamp)
         if last_stamp is not None and stamp <= last_stamp:
             duplicate += 1
@@ -226,81 +203,51 @@ def replay(args, scans, poses, origin, support):
         if layout != geometry:
             settings = grid_settings(args.config)
             settings.update(num_beams=len(scan.ranges), angle_min=float(scan.angle_min),
-                            angle_max=float(scan.angle_min + (len(scan.ranges) - 1) * scan.angle_increment),
-                            spatial_support_enabled=support)
+                            angle_max=float(scan.angle_min + (len(scan.ranges) - 1) * scan.angle_increment))
             grid = og.OccupancyGrid.create(**settings); geometry = layout; reset = True
-        elapsed = 0. if last_stamp is None else (stamp - last_stamp) * 1e-9
-        previous = grid
-        if reset:
-            first_free = None
         grid = grid.from_scan(np.asarray(scan.ranges, np.float32), np.float32(scan.range_max),
-            range_min=np.float32(scan.range_min), pose=pose, scan_id=np.int32(sequence),
-            age_s=np.float32(0.), elapsed_s=np.float32(elapsed), reset=np.bool_(reset))
+                              range_min=np.float32(scan.range_min), pose=pose,
+                              scan_id=np.int32(sequence), reset=np.bool_(reset))
         reset = False; last_stamp = stamp
         time_s = (stamp - origin) * 1e-9
         selected = [event for event in args.events if event - args.before <= time_s <= event + args.after]
         if selected:
-            metrics = frame_metrics(scan, grid, time_s)
-            if first_free is not None:
-                _, _, _, hit, free = scan_evidence(scan, grid.spec)
-                first_free, disappearance = disappearance_metrics(previous, grid, first_free, hit, free, time_s, elapsed)
-                metrics.update(disappearance)
-            else:
-                first_free = np.where(np.asarray(grid.clear_count) == 1, time_s, 0).astype(np.float32)
+            metrics = frame_metrics(scan, pose, grid, time_s)
             for event in selected:
                 rows[event].append(metrics)
                 if event not in snapshots or abs(time_s - event) < abs(snapshots[event][0] - event):
-                    snapshots[event] = (time_s, scan, grid)
-        else:
-            first_free = None
+                    snapshots[event] = (time_s, scan, pose, grid)
     if args.plots:
-        for event, (time_s, scan, grid) in snapshots.items():
-            save_snapshot(args.plots, event, support, scan, grid, time_s)
-    return dict(support=support, skipped_unbracketed_or_jump_pose=skipped_pose,
+        for event, (time_s, scan, pose, grid) in snapshots.items():
+            save_snapshot(args.plots, event, scan, pose, grid, time_s)
+    return dict(skipped_unbracketed_or_jump_pose=skipped_pose,
                 duplicate_or_older_scans=duplicate,
                 intervals={str(event): summarize(values) for event, values in rows.items()})
 
 
 def controlled_disappearance(settings):
-    """Measure policy with controlled rays; not disappearance ground truth from bag."""
     settings = dict(settings, num_beams=811, angle_min=-3*np.pi/4, angle_max=3*np.pi/4)
     grid = og.OccupancyGrid.create(**settings)
     rays = jnp.full(811, 1., jnp.float32)
-    grid = grid.from_scan(rays, 100., scan_id=1)
-    cohort = np.asarray(grid.remaining_hold_s) > 0
-    free_times = [(index + 1) / 15 for index in range(grid.spec.clear_scans)]
+    single = grid.from_scan(rays, 100., scan_id=1)
+    cohort = np.asarray(single.occupied)
+    single_cleared = single.from_scan(rays * 3, 100., scan_id=2)
+
+    confirmed = single.from_scan(rays, 100., scan_id=2)
     counts = []
-    for sequence in range(2, grid.spec.clear_scans + 2):
-        grid = grid.from_scan(rays * 3, 100., scan_id=sequence, elapsed_s=1/15)
-        counts.append(int((np.asarray(grid.remaining_hold_s)[cohort] > 0).sum()))
-    held = og.OccupancyGrid.create(**settings).from_scan(rays, 100., scan_id=1)
-    lifetime = held.spec.obstacle_hold_s
-    epsilon = min(.001, lifetime * .01)
-    tick_times = [lifetime / 3, lifetime * 2 / 3, lifetime - epsilon, lifetime + epsilon]
-    samples = []
-    previous = 0.
-    for tick in tick_times:
-        held = held.from_scan(rays, 100., scan_id=1, elapsed_s=tick - previous)
-        samples.append(int((np.asarray(held.remaining_hold_s)[cohort] > 0).sum()))
-        previous = tick
-    # Endpoints last observed as hits must expire to UNKNOWN, never measured FREE.
-    categories = np.unique(np.asarray(held.cells)[cohort]).tolist()
-    return dict(cohort_cells=int(cohort.sum()), remaining_after_each_distinct_free_scan=counts,
-                free_scan_times_after_hit_s=free_times,
-                required_positive_clearing_delay_from_first_free_s=free_times[-1] - free_times[0],
-                duplicate_tick_cumulative_times_s=tick_times,
-                remaining_after_duplicate_ticks=samples, expired_categories=categories,
-                note='Synthetic 15 Hz positive-free sequence and cached-scan timeout; not physical bag labels.')
+    for sequence in range(3, 8):
+        confirmed = confirmed.from_scan(rays * 3, 100., scan_id=sequence)
+        counts.append(int(np.asarray(confirmed.occupied)[cohort].sum()))
+    return dict(cohort_cells=int(cohort.sum()),
+                remaining_after_1_hit_then_miss=int(np.asarray(single_cleared.occupied)[cohort].sum()),
+                remaining_after_2_hits_then_misses=counts)
 
 
 def controlled_thin_hazards(settings):
-    """Ideal circular poles at beam/grid phases; exposes filtering and projection misses."""
     settings = dict(settings, num_beams=811, angle_min=-3*np.pi/4, angle_max=3*np.pi/4)
-    base = og.OccupancyGrid.create(**settings)
-    spec = base.spec
+    grid = og.OccupancyGrid.create(**settings)
+    spec = grid.spec
     angles = spec.angle_min + np.arange(spec.num_beams) * spec.angle_increment
-    cell_range, beam, in_fov = og._polar(spec.shape, spec.resolution, spec.middle, spec.lidar_pose,
-                                        spec.angle_min, spec.angle_increment, spec.num_beams)
     from itertools import product
     results = []
     cases = product([.02, .05, .10], [1., 2., 4.], [0., .5],
@@ -312,39 +259,28 @@ def controlled_thin_hazards(settings):
         discriminant = (diameter / 2)**2 - (center * np.sin(delta))**2
         pole = (discriminant >= 0) & (np.cos(delta) > 0)
         ranges = np.where(pole, center * np.cos(delta) - np.sqrt(np.maximum(discriminant, 0)), 10.).astype(np.float32)
-        raw = in_fov & pole[beam] & (np.abs(cell_range - ranges[beam]) < spec.resolution)
-        row = dict(diameter_m=diameter, center_distance_m=float(center), beam_phase=phase,
-                   lateral_shift_m=lateral, forward_shift_m=shift,
-                   pole_return_beams=int(pole.sum()), projected_pole_cells=int(raw.sum()))
-        for support in [True, False]:
-            grid = replace(base, spec=replace(spec, spatial_support_enabled=support))
-            updated = grid.from_scan(ranges, 100., scan_id=1)
-            row['occupied_pole_cells_support_' + str(support).lower()] = int((np.asarray(updated.remaining_hold_s)[raw] > 0).sum())
-        results.append(row)
-    return dict(model='ideal circular pole, background 10 m, no sensor noise; not bag annotations',
-                cases=results,
-                filtering_misses=sum(r['projected_pole_cells'] > 0 and r['occupied_pole_cells_support_true'] == 0 for r in results),
-                projection_misses=sum(r['pole_return_beams'] > 0 and r['projected_pole_cells'] == 0 for r in results))
+        updated = grid.from_scan(ranges, 100., scan_id=1)
+        origin = np.asarray(updated.origin_m)
+        px = (ranges[pole] * np.cos(angles[pole]) - origin[0]) / spec.resolution
+        py = (ranges[pole] * np.sin(angles[pole]) - origin[1]) / spec.resolution
+        rows = np.floor(py).astype(int)
+        cols = np.floor(px).astype(int)
+        occupied_hits = int(np.asarray(updated.occupied)[rows, cols].sum()) if pole.any() else 0
+        results.append(dict(diameter_m=diameter, pole_return_beams=int(pole.sum()),
+                            occupied_pole_cells=occupied_hits))
+    return dict(cases=len(results),
+                misses=sum(r['pole_return_beams'] > 0 and r['occupied_pole_cells'] == 0 for r in results))
 
 
 def main():
     args = arguments()
     scans, poses, origin = read_recording(args)
-    offsets = [(received - stamp_ns(scan.header.stamp)) * 1e-6 for scan, received in scans]
-    results = [replay(args, scans, poses, origin, support) for support in (True, False)]
+    results = replay(args, scans, poses, origin)
     report = dict(bag=str(args.bag.resolve()), config=str(args.config.resolve()),
-                  grid_settings=grid_settings(args.config), bag_start_ns=origin,
-                  first_scan_header_offset_s=(stamp_ns(scans[0][0].header.stamp) - origin) * 1e-9,
-                  receipt_minus_header_ms_median_p95=[float(np.median(offsets)), float(np.percentile(offsets, 95))],
-                  interval_halfwidths_s=[args.before, args.after],
-                  time_basis='scan acquisition header relative to bag start; all earlier scans integrated as warm history',
-                  results=results, disappearance=controlled_disappearance(grid_settings(args.config)),
-                  thin_hazards=controlled_thin_hazards(grid_settings(args.config)),
-                  limitations=['Scan-once ideal acquisition-age=0 replay; not control/drive timing or physical actuation.',
-                               'Bounded interpolated /pf/pose/odom; not latest-pose-at-arrival production approximation.',
-                               'Narrow coherent returns are candidates, not annotated legs or thin-object ground truth.',
-                               'Band metric is local radial span (+/-0.5 m), not physical wall thickness.',
-                               'Unbracketed poses/localization jumps skip scan and reset next history.'])
+                  grid_settings=grid_settings(args.config),
+                  results=results,
+                  disappearance=controlled_disappearance(grid_settings(args.config)),
+                  thin_hazards=controlled_thin_hazards(grid_settings(args.config)))
     print(json.dumps(report, indent=2))
 
 

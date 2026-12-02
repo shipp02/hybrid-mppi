@@ -247,25 +247,24 @@ class TopPathPublication:
 
 
 class SharedOccupancyGrid:
-    """Latest-only raw cells and matching world pose; writers never wait."""
+    """Latest-only world-aligned occupancy values and bottom-left origin; writers never wait."""
 
     def __init__(self, context, settings):
         self.resolution = settings['resolution']
-        self.middle = settings['middle']
         self.shape = (int(np.ceil(settings['height'] / self.resolution)),
                       int(np.ceil(settings['width'] / self.resolution)))
-        self._cells = context.RawArray('B', int(np.prod(self.shape)))
-        self._pose = context.RawArray('d', 3)
+        self._cells = context.RawArray('f', int(np.prod(self.shape)))
+        self._origin = context.RawArray('d', 2)
         self._stamp = context.RawValue('q', 0)
         self._sequence = context.RawValue('Q', 0)
         self._lock = context.Lock()
 
-    def try_record(self, cells, pose, stamp_ns):
-        if cells.shape != self.shape or not self._lock.acquire(False):
+    def try_record(self, occ, origin_m, stamp_ns):
+        if occ.shape != self.shape or not self._lock.acquire(False):
             return False
         try:
-            np.frombuffer(self._cells, dtype=np.uint8)[:] = cells.ravel()
-            np.frombuffer(self._pose, dtype=np.float64)[:] = pose[:3]
+            np.frombuffer(self._cells, dtype=np.float32)[:] = np.asarray(occ, np.float32).ravel()
+            np.frombuffer(self._origin, dtype=np.float64)[:] = np.asarray(origin_m, np.float64)[:2]
             self._stamp.value = stamp_ns
             self._sequence.value += 1
         finally:
@@ -274,30 +273,28 @@ class SharedOccupancyGrid:
 
     def snapshot(self):
         with self._lock:
-            return (np.frombuffer(self._cells, dtype=np.uint8).copy().reshape(self.shape),
-                    np.frombuffer(self._pose, dtype=np.float64).copy(),
+            return (np.frombuffer(self._cells, dtype=np.float32).copy().reshape(self.shape),
+                    np.frombuffer(self._origin, dtype=np.float64).copy(),
                     self._stamp.value, self._sequence.value)
 
 
-def build_occupancy_grid(cells, pose, stamp, shared, frame):
-    """Transpose [forward, left] into ROS [y, x]; place origin in world frame."""
+def build_occupancy_grid(occ, origin_m, stamp, shared, frame):
+    """Build standard ROS OccupancyGrid directly from [row=y, col=x] layout."""
     from nav_msgs.msg import OccupancyGrid
 
-    x, y, yaw = pose
-    forward, left = -shared.middle[1], -shared.middle[0]
+    rows, cols = occ.shape
     message = OccupancyGrid()
     message.header.frame_id = frame
     message.header.stamp.sec = int(stamp) // 1_000_000_000
     message.header.stamp.nanosec = int(stamp) % 1_000_000_000
     message.info.resolution = shared.resolution
-    message.info.width, message.info.height = cells.shape
-    message.info.origin.position.x = float(x + np.cos(yaw) * forward - np.sin(yaw) * left)
-    message.info.origin.position.y = float(y + np.sin(yaw) * forward + np.cos(yaw) * left)
+    message.info.width = cols
+    message.info.height = rows
+    message.info.origin.position.x = float(origin_m[0])
+    message.info.origin.position.y = float(origin_m[1])
     message.info.origin.position.z = 0.02  # above the map plane, which would hide it
-    message.info.origin.orientation.z = float(np.sin(yaw / 2))
-    message.info.origin.orientation.w = float(np.cos(yaw / 2))
-    # Controller cell codes: UNKNOWN=1, FREE=2, OCCUPIED=3.
-    message.data = np.array([-1, -1, 0, 100], dtype=np.int8)[cells.T].ravel().tolist()
+    message.info.origin.orientation.w = 1.0
+    message.data = np.clip(np.rint(occ * 100.0), 0, 100).astype(np.int8).ravel().tolist()
     return message
 
 
@@ -311,11 +308,11 @@ class OccupancyGridPublication:
         self.timer = node.create_timer(PUBLISH_PERIOD, self.publish)
 
     def publish(self):
-        cells, pose, stamp, sequence = self.shared.snapshot()
+        occ, origin_m, stamp, sequence = self.shared.snapshot()
         if sequence == self.sequence:
             return
         self.sequence = sequence
-        self.publisher.publish(build_occupancy_grid(cells, pose, stamp, self.shared, self.frame))
+        self.publisher.publish(build_occupancy_grid(occ, origin_m, stamp, self.shared, self.frame))
 
 
 def run_publisher(history, stop, frame, top_paths=None, publish_history=True, occupancy_grid=None):
