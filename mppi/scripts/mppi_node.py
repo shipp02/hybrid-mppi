@@ -200,24 +200,18 @@ def cost_components(X, U, ref, cfg, grid):
 
     error = error.at[:, 2].set(yaw_error)
     
-    # Map rollout trajectory into local car frame for collision evaluation
-    local_traj = trajectory_to_car_frame(X[1:], X[0, 0], X[0, 1], X[0, 2])
-    
-    # Evaluate collisions using the immutable JAX occupancy grid
-    grid_traj = trajectory_to_grid_frame(X[1:], X[0], grid)
-    obs_blocked = grid.is_free(grid_traj)
     # Arc length from the car to each rollout point, including the first segment.
-    local_xy = jnp.concatenate((jnp.zeros((1, 2)), local_traj[:, :2]), axis=0)
-    path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(local_xy, axis=0), axis=1))
+    path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(X[:, :2], axis=0), axis=1))
     # Distance in meters: 10 at the car, 5 at 1 m, decreasing farther ahead.
     blocked_penalty = 1e1 / (1.0 + path_dist)
     # Grows with how deep the body is inside the inflated zone: once the car is
     # inside it, every sample collides on its first steps, and a flat penalty left
     # no preference for the samples that leave the zone.
-    clearance = grid.clearance(grid_traj)
+    clearance = grid.clearance(X[1:])
+    obs_free = clearance >= grid.spec.inflation_radius
     depth = jnp.maximum(grid.spec.inflation_radius - clearance, 0.0)
     # Keep timestep costs separate: mppi_update owns horizon/cost-to-go sums.
-    obs_block_cost = cfg.OBSTACLE_WEIGHT * jnp.where(~obs_blocked, blocked_penalty * (1.0 + 20.0 * depth), 0.0)
+    obs_block_cost = 10 * jnp.where(~obs_free, blocked_penalty * (1.0 + 20.0 * depth), 0.0)
     # Soft push away from obstacles and walls closer than distance_cap: 0 beyond it,
     # CLEARANCE_WEIGHT at the inflated edge. Between an obstacle and a wall the
     # pushes from both sides balance in the middle of the gap.
@@ -359,8 +353,7 @@ def mppi_weights(S, cfg, mask=None):
 def plan_blocked_steps(U, x0, cfg, grid, steering_prefix=None):
     """How many rollout steps of U put the body inside an inflated obstacle zone."""
     nominal = simulate(x0, U, cfg, steering_prefix)
-    local = trajectory_to_grid_frame(nominal[1:], x0, grid)
-    return jnp.sum(~grid.is_free(local))
+    return jnp.sum(~grid.is_free(nominal[1:]))
 
 
 def plan_collides(U, x0, cfg, grid, steering_prefix=None):
@@ -379,12 +372,9 @@ def brake_before_collision(U, x0, cfg, grid, steering_prefix=None):
     even while it was steering away.
     """
     nominal = simulate(x0, U, cfg, steering_prefix)
-    local = trajectory_to_car_frame(nominal[1:], x0[0], x0[1], x0[2])
-    grid_traj = trajectory_to_grid_frame(nominal[1:], x0, grid)
-    touching = grid.clearance(grid_traj) < 0.16
+    touching = grid.clearance(nominal[1:]) < 0.16
     ahead = touching & (jnp.cumsum(~touching) > 0)     # after the first step out of contact
-    xy = jnp.concatenate((jnp.zeros((1, 2)), local[:, :2]), axis=0)
-    path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(xy, axis=0), axis=1))
+    path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(nominal[:, :2], axis=0), axis=1))
     room = jnp.maximum(path_dist[jnp.argmax(ahead)] - cfg.STOP_MARGIN, 0.0)
     speed_limit = jnp.maximum(jnp.sqrt(2.0 * -cfg.MIN_ACCEL * room), 0.3)
     accel = jnp.clip((speed_limit - x0[3]) / cfg.DT, cfg.MIN_ACCEL, cfg.MAX_ACCEL)
@@ -574,8 +564,11 @@ class ControlObservation(NamedTuple):
     ranges: jax.Array
     elapsed: jax.Array
     reset: jax.Array
-    range_max: jax.Array = np.float32(np.inf)
+    range_max: jax.Array | None = None
     steering_prefix: jax.Array | None = None
+    range_min: jax.Array | None = None
+    scan_id: jax.Array | None = None
+    scan_pose: jax.Array | None = None
 
 
 class OptimizationResult(NamedTuple):
@@ -662,15 +655,22 @@ def select_control_outputs(solution, observation, reference, grid, cfg, export_p
         solution.selection_metrics, reference)
 
 
+def advance_obstacle_grid(grid, observation):
+    """Supply scan acquisition pose and identity to the rolling obstacle grid."""
+    return grid.from_scan(
+        observation.ranges, jnp.inf if observation.range_max is None else observation.range_max,
+        range_min=0. if observation.range_min is None else observation.range_min,
+        pose=observation.x0[:3] if observation.scan_pose is None else observation.scan_pose,
+        scan_id=observation.scan_id,
+        reset=observation.reset)
+
+
 @partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
 def control_step(state, observation, course, grid, cfg, *, export_path=False,
                  export_top_paths=False, scan_pose=None):
     """One compiled dispatch; helpers preserve domain responsibility boundaries."""
     state = prepare_warm_start(state, observation, cfg)
-    grid = grid.from_scan(
-        observation.ranges, observation.range_max,
-        pose=observation.x0[:3] if scan_pose is None else scan_pose[:3],
-        reset=observation.reset)
+    grid = advance_obstacle_grid(grid, observation)
     reference = build_reference(observation.x0, course, cfg)
     solution = optimize_controls(state, observation, reference, grid, cfg, export_top_paths)
     return select_control_outputs(solution, observation, reference, grid, cfg, export_path)
@@ -925,6 +925,9 @@ class MPPI(Node):
         self.metrics = ControlMetricsPublisher(self)
         self._odom_child_frame = ''
         self._latest_scan = None
+        self._scan_cache = ScanCache()
+        self._sensor_reset = False
+        self._last_sensor_clock_ns = None
         self.tf_buffer = Buffer()
         self.tf_listener = TransformListener(self.tf_buffer, self)
         self._control_latencies = []
@@ -938,17 +941,22 @@ class MPPI(Node):
         self.declare_parameter('obstacle_inflation', 0.22)
         self.declare_parameter('clearance_range', 0.25)
         self.declare_parameter('lidar_forward_offset', 0.0)
+        self.declare_parameter('grid_max_scan_age_s', 0.20)
+        self._max_scan_age_s = float(self.get_parameter('grid_max_scan_age_s').value)
+        if not np.isfinite(self._max_scan_age_s) or self._max_scan_age_s <= 0:
+            raise ValueError('grid_max_scan_age_s must be positive and finite')
         inflation = float(self.get_parameter('obstacle_inflation').value)
         self._grid_settings = dict(
-            width=3.0,
-            height=float(self.get_parameter('grid_forward').value) + 1.0,
-            middle=(1.5, 1.0),
-            resolution=0.05,
             inflation_radius=inflation,
             distance_cap=inflation + max(
                 float(self.get_parameter('clearance_range').value),
                 self.config.CORRIDOR_R_MAX if self.tracker_reference == 'corridor' else 0.0),
         )
+        for name in ('width', 'height', 'resolution', 'min_hit_range',
+                     'decay', 'hit_inc', 'occ_threshold'):
+            self.declare_parameter('grid_' + name, getattr(og.GridConfig(), name))
+            self._grid_settings[name] = self.get_parameter('grid_' + name).value
+        og.GridConfig(**self._grid_settings)  # fail startup on invalid tuning
         self.grid = None
         self._grid_frames = None
 
@@ -1118,6 +1126,7 @@ class MPPI(Node):
 
     def odom_callback(self, msg):
         """Cache measured motion; actuator command state is attached at each tick."""
+        previous_odom = self._latest_odom
         try:
             self._latest_odom = measured_state(msg, self.config)
         except ValueError as exc:
@@ -1125,6 +1134,17 @@ class MPPI(Node):
             self.get_logger().error(str(exc), throttle_duration_sec=1.0)
             self._publish_stop(self.get_clock().now())
             return
+        source = (msg.header.frame_id, msg.child_frame_id)
+        previous_source = getattr(self, '_pose_source', source)
+        jumped = (previous_odom is not None and
+                  (np.linalg.norm(self._latest_odom[:2] - previous_odom[:2]) > 1.0 or
+                   abs(np.arctan2(np.sin(self._latest_odom[2] - previous_odom[2]),
+                                  np.cos(self._latest_odom[2] - previous_odom[2]))) > 1.0))
+        if source != previous_source or jumped:
+            self._scan_cache.invalidate()
+            self._latest_scan = None
+            self._sensor_reset = True
+        self._pose_source = source
         self._latest_odom_stamp = msg.header.stamp
         self._odom_child_frame = msg.child_frame_id if msg.child_frame_id else 'odom'
 
@@ -1136,18 +1156,37 @@ class MPPI(Node):
         return MapObstacleDebug(self)
 
     def scan_callback(self, msg):
-        if self.map_obstacles is not None:
-            self.map_obstacles.observe(msg)
-        ranges = np.asarray(msg.ranges, dtype=np.float32).copy()
-        self._latest_scan = (
-            ranges,
-            float(msg.angle_min),
-            float(msg.angle_increment),
-            float(msg.range_min),
-            float(msg.range_max),
-            msg.header.frame_id,
-            msg.header.stamp,
-        )
+        self._check_sensor_clock(self.get_clock().now())
+        try:
+            accepted = self._scan_cache.accept(
+                msg, self._latest_odom, self._latest_odom_stamp,
+                self._max_scan_age_s)
+        except ValueError as exc:
+            self._scan_cache.invalidate()
+            self._latest_scan = None
+            self.get_logger().error(str(exc), throttle_duration_sec=1.0)
+            self._publish_stop(self.get_clock().now())
+            return
+        if accepted:
+            self._latest_scan = self._scan_cache.latest
+            if self.map_obstacles is not None:
+                self.map_obstacles.observe(msg)
+
+    def _check_sensor_clock(self, now):
+        current = now.nanoseconds
+        monotonic = time.monotonic()
+        previous_mono = getattr(self, '_last_sensor_monotonic', monotonic)
+        jumped = (self._last_sensor_clock_ns is not None and
+                  (current < self._last_sensor_clock_ns or
+                   abs((current - self._last_sensor_clock_ns) * 1e-9 -
+                       (monotonic - previous_mono)) > self._max_scan_age_s))
+        if jumped:
+            self._scan_cache.invalidate(clock_reset=True)
+            self._latest_scan = None
+            self._sensor_reset = True
+            self._last_control_time = None
+        self._last_sensor_clock_ns = current
+        self._last_sensor_monotonic = monotonic
 
     def _lookup_lidar_pose(self, scan_frame, scan_stamp):
         """Return the LiDAR pose relative to the odometry pose [forward m, left m, yaw].
@@ -1158,18 +1197,10 @@ class MPPI(Node):
         """
         return (float(self.get_parameter('lidar_forward_offset').value), 0.0, 0.0)
 
-    @staticmethod
-    def _scan_geometry(scan):
-        """Beam count and angular span of a cached scan."""
-        ranges, angle_min, angle_increment = scan[:3]
-        return dict(num_beams=len(ranges), angle_min=angle_min,
-                    angle_max=angle_min + angle_increment * (len(ranges) - 1))
-
     def _ensure_grid(self, scan):
-        """Cache rigid sensor geometry; rebuild if a frame or the beam layout changes."""
-        scan_frame, scan_stamp = scan[5], scan[6]
-        geometry = self._scan_geometry(scan)
-        frames = (self._odom_child_frame, scan_frame, tuple(geometry.values()))
+        """Rebuild on sensor geometry or pose-source/frame changes."""
+        scan_frame, scan_stamp = scan.frame, scan.stamp
+        frames = (self._pose_source, scan_frame, scan.geometry)
         if self._grid_frames == frames:
             return True
         lidar_pose = self._lookup_lidar_pose(scan_frame, scan_stamp)
@@ -1182,8 +1213,11 @@ class MPPI(Node):
         # Do not leave a previous drive command active during JAX compilation.
         self._publish_stop(self.get_clock().now())
         grid_start = time.perf_counter()
-        self.grid = og.OccupancyGrid.create(
-            lidar_pose=lidar_pose, **self._grid_settings, **geometry)
+        settings = dict(self._grid_settings, angle_min=scan.angle_min,
+                        angle_max=scan.angle_min + (len(scan.ranges) - 1) * scan.angle_increment,
+                        num_beams=len(scan.ranges))
+        self.grid = og.OccupancyGrid.create(lidar_pose=lidar_pose, **settings)
+        self._sensor_reset = True
         jax.block_until_ready(self.grid)
         self.get_logger().info(
             f'Occupancy grid ready in {time.perf_counter() - grid_start:.3f} s; starting JAX warmup')
@@ -1228,7 +1262,7 @@ class MPPI(Node):
             'compute_ms': (time.perf_counter() - control_start) * 1e3,
             'period_ms': (control_start - last_start) * 1e3 if last_start is not None else float('nan'),
             'odom_age_ms': stamp_age_ms(now.nanoseconds, self._latest_odom_stamp),
-            'scan_age_ms': stamp_age_ms(now.nanoseconds, self._latest_scan[6]),
+            'scan_age_ms': stamp_age_ms(now.nanoseconds, self._latest_scan.stamp),
         }, selection=selection)
 
     def _track_and_publish(self, observation, now):
@@ -1291,10 +1325,12 @@ class MPPI(Node):
 
     def _prepare_control_observation(self, now):
         """Validate sensors and compute host-side timing/reset policy."""
+        self._check_sensor_clock(now)
         odom = self._latest_odom
         scan = self._latest_scan
 
         if odom is None:
+            self._publish_stop(now)
             return
 
         now_sec = now.nanoseconds * 1e-9
@@ -1312,9 +1348,17 @@ class MPPI(Node):
             self._publish_stop(now)
             return
 
-        ranges, angle_min, angle_increment, range_min, range_max, scan_frame, scan_stamp = scan
+        age_s = stamp_age_ms(now.nanoseconds, scan.stamp) * 1e-3
+        if not 0 <= age_s <= self._max_scan_age_s:
+            self._publish_stop(now)
+            return
         if not self._ensure_grid(scan):
             self._publish_stop(now)
+            return
+        # Warmup may have blocked long enough to invalidate this observation.
+        age_s = stamp_age_ms(self.get_clock().now().nanoseconds, scan.stamp) * 1e-3
+        if not 0 <= age_s <= self._max_scan_age_s:
+            self._publish_stop(self.get_clock().now())
             return
 
         elapsed = (
@@ -1325,16 +1369,15 @@ class MPPI(Node):
         self._last_control_time = now_sec
         elapsed = float(np.clip(elapsed, 0.0, self.config.DT))
 
-        reset = (
-            self.last_x0 is not None
-            and np.hypot(*(x0[:2] - self.last_x0[:2])) > 1.0
-        )
+        reset = self._sensor_reset
+        self._sensor_reset = False
         self.last_x0 = x0.copy()
         steering_prefix = (self._steering_history.prefix_at(now.nanoseconds)
                            if self.config.steering_delay_steps else None)
         return ControlObservation(
-            x0.astype(np.float32), ranges, np.float32(elapsed), np.bool_(reset),
-            np.float32(range_max), steering_prefix)
+            x0.astype(np.float32), scan.ranges, np.float32(elapsed), np.bool_(reset),
+            np.float32(scan.range_max), steering_prefix, np.float32(scan.range_min),
+            np.int32(scan.sequence), scan.pose)
 
     def _observed_vehicle_state(self, odom):
         """Use latest published setpoints, not command state from an older odom tick."""
@@ -1368,7 +1411,7 @@ class MPPI(Node):
             return
         self.last_grid_export = current
         self.path_publisher.occupancy_grid.try_record(
-            jax.device_get(self.grid.cells), observation.x0, now.nanoseconds)
+            *jax.device_get((self.grid.occ, self.grid.origin_m)), now.nanoseconds)
 
     def _publish_corridor(self, corridor, now):
         """Throttle bounded host snapshots; sidecar owns circle construction/ROS."""

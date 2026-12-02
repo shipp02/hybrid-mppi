@@ -90,7 +90,7 @@ def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose
     xs = np.arange(-5.0, 40.0, 0.05)
     course = jnp.asarray(np.column_stack((xs, 0 * xs, 0 * xs, 0 * xs + speed)).astype(np.float32))
     grid = c.og.OccupancyGrid.create(
-        width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
+        width=10.0, height=10.0, resolution=0.05, num_beams=811,
         inflation_radius=inflation, distance_cap=inflation + clearance_range)
     state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, cfg.NU)),
                               jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))

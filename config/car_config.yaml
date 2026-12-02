@@ -36,6 +36,15 @@ mppi_node:
     # Where the LiDAR sits ahead of the odom pose [m]. The particle filter pose IS
     # the laser frame, so 0. (A wrong offset shifts every obstacle by that much.)
     lidar_forward_offset: 0.0
+    # World-aligned rolling leaky-integrator occupancy grid.
+    grid_width: 10.0
+    grid_height: 10.0
+    grid_resolution: 0.05
+    grid_min_hit_range: 0.05
+    grid_decay: 0.70
+    grid_hit_inc: 0.60
+    grid_occ_threshold: 0.50
+    grid_max_scan_age_s: 0.20
     # false = JAX on the Jetson GPU. true only for debugging (much slower).
     use_cpu: false
     # RViz/Foxglove debug topics. Off saves a little CPU; they never slow control.
