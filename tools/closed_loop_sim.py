@@ -53,6 +53,7 @@ def parse():
     ap.add_argument('--map', required=True, help='map yaml (map_server format)')
     ap.add_argument('--max-speed', type=float, default=None, help='max_speed (default: config)')
     ap.add_argument('--speed-scale', type=float, default=1.0)
+    ap.add_argument('--raw-speeds', action='store_true', help='use the route speeds as given (no feasible_speeds)')
     ap.add_argument('--laps', type=float, default=2.0)
     ap.add_argument('--seed', type=int, default=0)
     ap.add_argument('--pose-age', type=float, default=0.02)
@@ -90,6 +91,10 @@ def main():
     d = np.diff(wp[:, :2], axis=0)
     yaw = np.append(np.arctan2(d[:, 1], d[:, 0]), np.arctan2(d[-1, 1], d[-1, 0]))
     v_route = np.minimum(wp[:, -1] * a.speed_scale, cfg.MAX_SPEED)
+    if not a.raw_speeds:
+        wanted, v_route = v_route, c.feasible_speeds(wp[:, :2], v_route, cfg)
+        print(f'route speeds {wanted.min():.2f} .. {wanted.max():.2f} m/s, drivable {v_route.min():.2f} .. '
+              f'{v_route.max():.2f} m/s (lowered at {np.mean(wanted - v_route > 0.05):.0%} of the points)')
     course = c.make_course(np.column_stack((wp[:, :2], yaw, v_route)))
     W = wp[np.r_[True, np.linalg.norm(np.diff(wp[:, :2], axis=0), axis=1) > 1e-6], :2]
     if np.linalg.norm(W[0] - W[-1]) < 1e-6:

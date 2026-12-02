@@ -423,6 +423,66 @@ def make_course(waypoints):
     return Course(waypoints, fit_quintic_spline(waypoints))
 
 
+def route_curvature(xy, span=0.4):
+    """Curvature [1/m] at each point of a closed line (N, 2): the circle through the
+    points span metres before and after, averaged over the same distance."""
+    step = np.hypot(*(np.roll(xy, -1, 0) - xy).T)
+    k = max(int(round(span / np.median(step))), 1)
+    a, b, c = np.roll(xy, k, 0), xy, np.roll(xy, -k, 0)
+    cross = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+    sides = np.hypot(*(b - a).T) * np.hypot(*(c - b).T) * np.hypot(*(a - c).T)
+    kappa = 2.0 * np.abs(cross) / np.maximum(sides, 1e-9)
+    return np.convolve(np.r_[kappa[-k:], kappa, kappa[:k]], np.ones(2 * k + 1) / (2 * k + 1), 'valid')
+
+
+def feasible_speeds(xy, speeds, cfg):
+    """Host-side: the route speeds lowered to what the car can drive. At each point of
+    the closed route xy (N, 2), no faster than `speeds` and
+
+      - in a bend, no faster than GRIP_MARGIN of the grip allows (v^2 x curvature);
+      - slow enough to brake for what follows with -MIN_ACCEL, starting STEERING_DELAY_S
+        early (the car acts on a command that much late);
+      - no faster than MAX_ACCEL reaches from the point before,
+
+    the last two with what the tyres have left while turning. Every limit is a measured
+    one that the controller already uses.
+
+    Speeds above these are not driven anyway, and they mislead the controller: with
+    waypoint speeds x 1.2 the target stayed at 4.8 m/s up to a bend the grip allows at
+    3.5 m/s; the car entered at 5.0 m/s, could not turn, and ran 2.7 m wide into the
+    wall (houston2, 2026-12-02). The 1.5 s horizon saw that bend 7.5 m ahead, and the
+    braking needs 3.8 m: the look-ahead was not the limit, the target was. Braking
+    points come from the whole route here, so they do not depend on the horizon either.
+    """
+    xy, speeds = np.asarray(xy, dtype=float), np.asarray(speeds, dtype=float)
+    closing = len(xy) > 2 and np.allclose(xy[0], xy[-1])     # some files repeat the first point
+    pts, v = (xy[:-1], speeds[:-1].copy()) if closing else (xy, speeds.copy())
+    n = len(pts)
+    step = np.maximum(np.hypot(*(np.roll(pts, -1, 0) - pts).T), 1e-6)    # point i -> i + 1
+    a_lat = cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL
+    if np.isfinite(a_lat):
+        # no bend counts as tighter than the car can steer
+        tightest = np.tan(min(cfg.MAX_STEER, -cfg.MIN_STEER)) / cfg.WB
+        kappa = np.minimum(route_curvature(pts), tightest)
+        v = np.minimum(v, np.sqrt(a_lat / np.maximum(kappa, 1e-6)))
+        used = lambda i: min(v[i] ** 2 * kappa[i] / a_lat, 1.0)
+    else:
+        used = lambda i: 0.0
+    left_over = lambda i, limit: limit * np.sqrt(1.0 - used(i) ** 2)
+    for i in range(2 * n - 1, -1, -1):                 # backward: brake in time for what follows
+        j, nxt = i % n, (i + 1) % n
+        v[j] = min(v[j], np.sqrt(v[nxt] ** 2 + 2.0 * left_over(nxt, -cfg.MIN_ACCEL) * step[j]))
+    for i in range(2 * n):                             # forward: no faster than it can accelerate
+        j, nxt = i % n, (i + 1) % n
+        v[nxt] = min(v[nxt], np.sqrt(v[j] ** 2 + 2.0 * left_over(j, cfg.MAX_ACCEL) * step[j]))
+    if cfg.STEERING_DELAY_S > 0.0:                     # brake early: the lowest speed within v x delay ahead
+        ahead = np.cumsum(np.r_[0.0, np.r_[step, step][:-1]])
+        doubled = np.r_[v, v]
+        v = np.array([doubled[i:i + n][ahead[i:i + n] - ahead[i] <= doubled[i] * cfg.STEERING_DELAY_S].min()
+                      for i in range(n)])
+    return np.append(v, v[0]) if closing else v
+
+
 def prepare_warm_start(state, observation, cfg):
     """Reset after a pose jump, then advance the previous plan by the elapsed time."""
     initial_std = jnp.broadcast_to(jnp.array(cfg.U_STD, dtype=state.U_std.dtype), state.U_std.shape)
@@ -759,15 +819,23 @@ class MPPI(Node):
         d = np.diff(self.waypoints[:, :2], axis=0)
         yaw = np.arctan2(d[:, 1], d[:, 0])
         yaw = np.append(yaw, yaw[-1])
-        # speed_scale multiplies the waypoint speeds; max_speed then caps them. (The reference
-        # must not outrun the car, or the x/y targets run ahead and cut corners.)
+        # speed_scale multiplies the waypoint speeds, max_speed caps them, and feasible_speeds
+        # lowers them to what the grip, the brakes and the motor allow: a high scale or cap
+        # makes the straights faster, never the bends. (The reference must not outrun the
+        # car, or the x/y targets run ahead and cut corners.)
         speed_scale = float(self.get_parameter('speed_scale').value)
         if not 0.0 < speed_scale <= 2.0:
             raise ValueError(f'speed_scale must lie in (0, 2], got {speed_scale}')
-        self.waypoints[:, 3] = np.minimum(self.waypoints[:, 3] * speed_scale, self.config.MAX_SPEED)
+        wanted = np.minimum(self.waypoints[:, 3] * speed_scale, self.config.MAX_SPEED)
+        self.waypoints[:, 3] = feasible_speeds(self.waypoints[:, :2], wanted, self.config)
+        lowered = wanted - self.waypoints[:, 3]
         self.get_logger().info(
             f'Waypoint speeds x {speed_scale:g}, capped at {self.config.MAX_SPEED:g}: '
-            f'{self.waypoints[:, 3].min():.2f} .. {self.waypoints[:, 3].max():.2f} m/s')
+            f'{wanted.min():.2f} .. {wanted.max():.2f} m/s; drivable (grip '
+            f'{self.config.GRIP_MARGIN * self.config.MAX_LAT_ACCEL:.1f} m/s^2 in bends, braking '
+            f'{-self.config.MIN_ACCEL:g}, acceleration {self.config.MAX_ACCEL:g} m/s^2): '
+            f'{self.waypoints[:, 3].min():.2f} .. {self.waypoints[:, 3].max():.2f} m/s, lowered at '
+            f'{np.mean(lowered > 0.05):.0%} of the points, by up to {lowered.max():.2f} m/s')
         # Fixed course geometry: fit the spline once, upload once.
         self.course = jax.device_put(make_course(np.column_stack((
             self.waypoints[:, :2], yaw, self.waypoints[:, 3],
