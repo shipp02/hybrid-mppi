@@ -9,7 +9,7 @@ import numpy as np
 from test_control_step import controller as c
 import corridor as cr
 import quintic_spline as qs
-from acados_tracker import AcadosTracker, INACTIVE_RADIUS
+from acados_tracker import AcadosTracker, INACTIVE_RADIUS, align_corridor_horizon, clamp_corridor_tail
 
 BEAMS, ANGLE = 819, 2.356
 
@@ -201,6 +201,73 @@ class TrackerCorridorTest(unittest.TestCase):
         centers = np.column_stack((np.arange(4.) * 2., np.zeros(4)))
         tracker._load_corridor((centers, np.full(4, .1)), np.zeros((4, 4)))
         tracker.solver.set_flat.assert_called_once()
+
+    def test_corridor_decouples_control_references_and_keeps_mppi_weights_independent(self):
+        tracker = self.tracker(
+            Q=(9., 99., 9., 9.), Qf=(8., 88., 8., 8.), R=(2., 3.), Rd=(4., 5.),
+            CORRIDOR_SPEED_WEIGHT=7.5, CORRIDOR_ACCEL_RATE_WEIGHT=0.25,
+            CORRIDOR_STEER_RATE_WEIGHT=45., CORRIDOR_TERMINAL_XY_WEIGHT=1.2)
+        tracker._load_corridor((np.zeros((4, 2)), np.full(4, .4)), np.zeros((4, 4)))
+        stage_diag = np.diag(tracker.solver.cost_set.call_args_list[0].args[2])
+        terminal_diag = np.diag(tracker.solver.cost_set.call_args_list[-1].args[2])
+        np.testing.assert_array_equal(stage_diag[:3], 0.)
+        self.assertEqual(stage_diag[3], 7.5)
+        np.testing.assert_array_equal(stage_diag[4:6], 0.)
+        np.testing.assert_array_equal(stage_diag[6:8], [0.25, 45.])
+        np.testing.assert_array_equal(terminal_diag[:4], [1.2, 1.2, 0., 7.5])
+
+        baseline = self.tracker(CORRIDOR_TRACK_CONTROLS=True)
+        baseline._load_corridor((np.zeros((4, 2)), np.full(4, .4)), np.zeros((4, 4)))
+        baseline_diag = np.diag(baseline.solver.cost_set.call_args_list[0].args[2])
+        np.testing.assert_array_equal(baseline_diag[4:6], [0.01, 1.0])
+
+    def test_zero_radius_corridor_is_rejected_by_loader_and_clamped_at_tail(self):
+        tracker = self.tracker()
+        with self.assertRaisesRegex(ValueError, 'radii must be positive'):
+            tracker._load_corridor((np.zeros((4, 2)), np.array([.4, .4, 0., .4])), np.zeros((4, 4)))
+        tracker.solver.set_flat.assert_not_called()
+
+        with self.assertRaisesRegex(ValueError, 'horizon start'):
+            clamp_corridor_tail((np.zeros((4, 2)), np.array([0., .4, .4, .4])))
+        centers = np.column_stack((np.arange(4.), np.zeros(4)))
+        (clamped_c, clamped_r), first_invalid = clamp_corridor_tail(
+            (centers, np.array([.4, .3, 0., .5])))
+        self.assertEqual(first_invalid, 2)
+        np.testing.assert_allclose(clamped_c, [[0., 0.], [1., 0.], [1., 0.], [1., 0.]])
+        np.testing.assert_allclose(clamped_r, [.4, .3, .3, .3])
+
+    def test_align_corridor_horizon_shifts_and_holds_terminal_ball(self):
+        cfg = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_MAX_SHIFT_STEPS=2)
+        states = np.column_stack((np.arange(4.), np.zeros(4), np.zeros(4), np.full(4, 2.)))
+        controls = np.column_stack((np.arange(3.), np.arange(3.) * 0.1))
+        centers = states[:, :2]
+        radii = np.array([.5, .4, .3, .2])
+        shifted_s, shifted_u, (shifted_c, shifted_r), k0, first_invalid = align_corridor_horizon(
+            states, controls, (centers, radii), elapsed_s=0.11, cfg=cfg)
+        self.assertEqual(k0, 2)
+        self.assertIsNone(first_invalid)
+        np.testing.assert_allclose(shifted_s[:, 0], [2., 3., 3., 3.])
+        np.testing.assert_allclose(shifted_u[:, 0], [2., 2., 2.])
+        np.testing.assert_allclose(shifted_c[:, 0], [2., 3., 3., 3.])
+        np.testing.assert_allclose(shifted_r, [.3, .2, .2, .2])
+
+    def test_stage0_dt_cmd_updates_slew_bound_and_read_controls_check(self):
+        tracker = self.tracker(MIN_ACCEL=-3., MAX_ACCEL=3., MIN_STEER=-.35, MAX_STEER=.35)
+        tracker.max_steer_rate = 2.0
+        tracker._stage0_slew_dt = tracker.cfg.DT
+        tracker._load_speed_bounds = Mock()
+        tracker._load_tracking_targets = Mock()
+        tracker._load_reference(np.zeros(6), np.zeros((4, 6)), np.zeros((3, 2)), np.zeros((4, 4)),
+                                stage0_dt=0.02)
+        calls = tracker.solver.constraints_set.call_args_list
+        self.assertEqual(calls[0].args[:2], (0, 'lh'))
+        np.testing.assert_allclose(calls[0].args[2], [-0.04])
+        np.testing.assert_allclose(calls[1].args[2], [0.04])
+
+        tracker.solver.get_flat.return_value = np.array([0., 0.05, 0., 0.05, 0., 0.05])
+        with self.assertRaisesRegex(RuntimeError, 'stage-0 steering slew'):
+            tracker._read_controls(np.zeros(2), stage0_dt=0.02)
+        np.testing.assert_allclose(tracker._read_controls(np.zeros(2), stage0_dt=0.05)[0], [0., 0.05])
 
 
 class DelayCompensationTest(unittest.TestCase):

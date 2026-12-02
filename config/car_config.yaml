@@ -246,3 +246,13 @@ mppi_node:
     tracker: none
     tracker_prebuilt_dir: ''
     tracker_max_steer_rate: 3.141592653589793
+    # Corridor-mode MPC weights (independent of MPPI Q/Qf/R/Rd).
+    corridor_speed_weight: 5.5
+    corridor_accel_rate_weight: 0.01
+    corridor_steer_rate_weight: 10.0
+    corridor_terminal_xy_weight: 0.0
+    corridor_q: 0.0
+    corridor_track_controls: false
+    corridor_feedback: true
+    corridor_async: false
+    corridor_mpc_rate_hz: 50.0

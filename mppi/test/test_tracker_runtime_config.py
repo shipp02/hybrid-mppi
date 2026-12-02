@@ -72,6 +72,32 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
             for iteration in range(1, cfg.CORRIDOR_SQP_ITERS + 1):
                 self.assertIn(f'mpc.solve_{iteration}', timings)
 
+    @unittest.skipUnless(NATIVE_DIR, 'Set TRACKER_NATIVE_DIR to compiled solver directory')
+    def test_corridor_objective_is_invariant_to_mppi_control_references(self):
+        cfg = self.config()
+        with tempfile.TemporaryDirectory(prefix='tracker-corridor-decouple-') as directory:
+            root = Path(directory)
+            shutil.copy(GENERATED / 'acados_ocp.json', root / 'acados_ocp.json')
+            for library in Path(NATIVE_DIR).glob('libacados_ocp_solver_*'):
+                shutil.copy(library, root / library.name)
+            tracker = AcadosTracker(cfg, max_steer_rate=.8, export_directory=root, generate=False)
+            states = np.zeros((cfg.H + 1, 4))
+            states[:, 0], states[:, 3] = np.arange(cfg.H + 1) * cfg.DT, 1.
+            controls_a = np.tile([0., -cfg.STEERING_OFFSET], (cfg.H, 1))
+            controls_b = np.tile([0.5, 0.15], (cfg.H, 1))
+            corridor = states[:, :2], np.full(cfg.H + 1, .3)
+            previous = controls_a[0]
+            from acados_tracker import prepare_reference
+            initial, nominal, _, targets = prepare_reference(
+                states[0], states, controls_a, previous, cfg, states)
+            tracker._load_reference(initial, nominal, controls_a, targets, cfg.DT)
+            tracker._load_corridor(corridor, nominal)
+            cost_a = tracker.solver.get_cost()
+            tracker._load_reference(initial, nominal, controls_b, targets, cfg.DT)
+            tracker.solver.set_flat('u', controls_a.ravel())
+            cost_b = tracker.solver.get_cost()
+            self.assertAlmostEqual(cost_a, cost_b, places=9)
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -43,9 +43,22 @@ class MPPIConfig:
     # solver iterations per tick: the ball constraint has zero gradient at its center,
     # where the MPPI warm start puts the first linearization
     CORRIDOR_SQP_ITERS: int = 3
+    # Independent MPC weights in corridor mode (do not reuse MPPI Q/Qf/R/Rd).
+    CORRIDOR_SPEED_WEIGHT: float = 5.5
+    CORRIDOR_ACCEL_RATE_WEIGHT: float = 0.01
     # MPC weight on steering change with a corridor; higher is gentler and more robust
     # to command delay
     CORRIDOR_STEER_RATE_WEIGHT: float = 10.0
+    # Optional quadratic terminal XY pull toward MPPI's endpoint (Phase 2).
+    CORRIDOR_TERMINAL_XY_WEIGHT: float = 0.0
+    # Keep MPPI control-reference costs off by default; True restores baseline ablation.
+    CORRIDOR_TRACK_CONTROLS: bool = False
+    # Feed smoothed MPC controls back into MPPI warm start in synchronous mode.
+    CORRIDOR_FEEDBACK: bool = True
+    # Run MPPI on a background thread and solve MPC on fresh odometry up to MPC rate.
+    CORRIDOR_ASYNC: bool = False
+    CORRIDOR_MPC_RATE_HZ: float = 50.0
+    CORRIDOR_MAX_SHIFT_STEPS: int = 10
     # predict the measured state this far ahead [s] with the applied command, so plans
     # start where the car is when the new command lands (compute delay)
     DELAY_COMPENSATION: float = 0.0
@@ -93,6 +106,17 @@ class MPPIConfig:
         """Reject unusable settings before tracing any rollout."""
         if self.CORRIDOR_R_MAX <= 0 or self.CORRIDOR_SQP_ITERS < 1 or self.DELAY_COMPENSATION < 0:
             raise ValueError('corridor r_max and solver iterations must be positive, delay >= 0')
+        nonnegative = (
+            'CORRIDOR_Q', 'CORRIDOR_SPEED_WEIGHT', 'CORRIDOR_ACCEL_RATE_WEIGHT',
+            'CORRIDOR_STEER_RATE_WEIGHT', 'CORRIDOR_TERMINAL_XY_WEIGHT',
+        )
+        if any(not math.isfinite(getattr(self, name)) or getattr(self, name) < 0
+               for name in nonnegative):
+            raise ValueError('corridor MPC weights must be finite and nonnegative')
+        if not math.isfinite(self.CORRIDOR_MPC_RATE_HZ) or self.CORRIDOR_MPC_RATE_HZ <= 0:
+            raise ValueError('corridor_mpc_rate_hz must be finite and positive')
+        if not isinstance(self.CORRIDOR_MAX_SHIFT_STEPS, int) or self.CORRIDOR_MAX_SHIFT_STEPS < 0:
+            raise ValueError('corridor_max_shift_steps must be a nonnegative integer')
         if self.DYNAMICS not in ('kinematic', 'dynamic'):
             raise ValueError('dynamics must be kinematic or dynamic')
         if self.H < 1 or self.T < 1:

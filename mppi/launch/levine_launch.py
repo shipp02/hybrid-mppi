@@ -20,9 +20,9 @@ PARAMETERS = {
     'use_cpu': True,
     'odom_topic' : '/ego_racecar/odom',
     'publish_selected_paths': False,
-    # Hybrid MPPI-MPC (arXiv 2208.02439): MPPI plans coarsely, the acados MPC tracks
-    # the race line inside a collision-free corridor around that plan, and its
-    # smoothed controls warm-start the next MPPI step (needs -DMPPI_BUILD_ACADOS=ON)
+    # Hybrid MPPI-MPC (arXiv 2208.02439): MPPI selects the route and constructs
+    # clearance balls; acados MPC smooths controls inside them while tracking
+    # MPPI speed targets (no race-line XY/yaw or MPPI control-reference tracking).
     'tracker': 'acados',
     'tracker_reference': 'corridor',
     'publish_corridor': True,

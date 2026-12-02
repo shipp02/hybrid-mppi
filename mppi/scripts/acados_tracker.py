@@ -1,4 +1,5 @@
 """Host-side bicycle tracker. Optional dependencies load only when enabled."""
+import math
 from pathlib import Path
 
 import numpy as np
@@ -160,6 +161,47 @@ def prepare_reference(x0, states, controls, previous_control, cfg, reference=Non
     return initial, augmented, controls, targets
 
 
+def clamp_corridor_tail(corridor):
+    """Reject invalid start circles and hold the last positive circle at an invalid tail."""
+    centers, radii = (np.array(value, dtype=float, copy=True) for value in corridor)
+    if centers.ndim != 2 or centers.shape[1] != 2 or radii.shape != (len(centers),):
+        raise ValueError('Invalid corridor horizon dimensions')
+    if not (np.isfinite(centers).all() and np.isfinite(radii).all()):
+        raise ValueError('Non-finite corridor')
+    invalid = np.flatnonzero(radii <= 0.0)
+    if invalid.size == 0:
+        return (centers, radii), None
+    first_invalid = int(invalid[0])
+    if first_invalid == 0:
+        raise ValueError('Invalid corridor: non-positive radius at horizon start')
+    centers[first_invalid:] = centers[first_invalid - 1]
+    radii[first_invalid:] = radii[first_invalid - 1]
+    return (centers, radii), first_invalid
+
+
+def align_corridor_horizon(states, controls, corridor, elapsed_s, cfg):
+    """Shift an MPPI plan by elapsed time using terminal-ball hold and tail clamping."""
+    states = np.asarray(states, dtype=float)
+    controls = np.asarray(controls, dtype=float)
+    if states.shape != (cfg.H + 1, 4) or controls.shape != (cfg.H, 2):
+        raise ValueError('Invalid tracker state/control horizon dimensions')
+    if not (np.isfinite(states).all() and np.isfinite(controls).all()):
+        raise ValueError('Non-finite tracker input')
+    if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
+        raise ValueError('Plan elapsed time must be finite and nonnegative')
+    centers, radii = (np.asarray(value, dtype=float) for value in corridor)
+    if centers.shape != (cfg.H + 1, 2) or radii.shape != (cfg.H + 1,):
+        raise ValueError('Invalid corridor horizon dimensions')
+    k0 = min(math.floor(elapsed_s / cfg.DT), cfg.H - 1, cfg.CORRIDOR_MAX_SHIFT_STEPS)
+    if k0 > 0:
+        states = np.vstack((states[k0:], np.repeat(states[-1:], k0, axis=0)))
+        controls = np.vstack((controls[k0:], np.repeat(controls[-1:], k0, axis=0)))
+        centers = np.vstack((centers[k0:], np.repeat(centers[-1:], k0, axis=0)))
+        radii = np.concatenate((radii[k0:], np.repeat(radii[-1:], k0)))
+    clamped, first_invalid = clamp_corridor_tail((centers, radii))
+    return states, controls, clamped, k0, first_invalid
+
+
 class AcadosTracker:
     """RTI iterations, relinearized at fresh MPPI nominal on each control tick."""
 
@@ -191,6 +233,7 @@ class AcadosTracker:
         self._speed_bound_steps = np.arange(1, cfg.H + 1) * cfg.DT
         self._speed_bounds = None
         self._corridor_weights_active = None
+        self._stage0_slew_dt = cfg.DT
 
     def _load_formulation(self, directory):
         """Check compiled structure/dynamics; numerical limits load at runtime."""
@@ -228,14 +271,33 @@ class AcadosTracker:
         ocp.code_gen_options.acados_lib_path = str(acados_root / 'lib')
         return ocp
 
-    def _load_reference(self, initial, nominal, controls, targets):
-        """Set RTI iterate and tracking targets, including measured initial state."""
+    def _load_reference(self, initial, nominal, controls, targets, stage0_dt=None):
+        """Set RTI iterate, tracking targets, measured initial state, and stage-0 slew."""
         self.solver.set_flat('x', nominal.ravel())
         self.solver.set_flat('u', controls.ravel())
         self._load_tracking_targets(controls, targets)
         self.solver.set(0, 'lbx', initial)
         self.solver.set(0, 'ubx', initial)
         self._load_speed_bounds(initial[3])
+        if stage0_dt is not None:
+            self._load_stage0_slew(stage0_dt)
+
+    def _resolve_stage0_dt(self, dt_cmd):
+        if dt_cmd is None:
+            return self.cfg.DT
+        dt_value = float(dt_cmd)
+        if not np.isfinite(dt_value) or dt_value <= 0.0:
+            raise ValueError('Tracker command interval dt_cmd must be finite and positive')
+        return min(dt_value, self.cfg.DT)
+
+    def _load_stage0_slew(self, stage0_dt):
+        if getattr(self, '_stage0_slew_dt', None) is not None and np.isclose(
+                stage0_dt, self._stage0_slew_dt, rtol=0.0, atol=1e-9):
+            return
+        slew = self.max_steer_rate * stage0_dt
+        self.solver.constraints_set(0, 'lh', np.array([-slew]))
+        self.solver.constraints_set(0, 'uh', np.array([slew]))
+        self._stage0_slew_dt = stage0_dt
 
     def _load_tracking_targets(self, controls, targets):
         """Pack the stage and terminal nonlinear least-squares references."""
@@ -287,6 +349,8 @@ class AcadosTracker:
                 raise ValueError('Invalid corridor horizon dimensions')
             if not (np.isfinite(centers).all() and np.isfinite(radii).all()):
                 raise ValueError('Non-finite corridor')
+            if np.any(radii <= 0.0):
+                raise ValueError('Invalid corridor: radii must be positive')
             balls = np.column_stack((centers, radii))
         parameters = np.empty((self.cfg.H + 1, 10))
         parameters[:, :3] = balls
@@ -303,16 +367,22 @@ class AcadosTracker:
         if active:
             # MPPI owns path selection; MPC smooths controls within its corridor.
             stage[:3] = 0.0
-            terminal[:3] = 0.0
-            stage[-1] = self.cfg.CORRIDOR_STEER_RATE_WEIGHT  # steering change
+            stage[3] = self.cfg.CORRIDOR_SPEED_WEIGHT
+            if not self.cfg.CORRIDOR_TRACK_CONTROLS:
+                stage[4:6] = 0.0
+            stage[6] = self.cfg.CORRIDOR_ACCEL_RATE_WEIGHT
+            stage[7] = self.cfg.CORRIDOR_STEER_RATE_WEIGHT
+            terminal[0:2] = self.cfg.CORRIDOR_TERMINAL_XY_WEIGHT
+            terminal[2] = 0.0
+            terminal[3] = self.cfg.CORRIDOR_SPEED_WEIGHT
         stage_w = np.diag(np.r_[stage, weight, weight])
         terminal_w = np.diag(np.r_[terminal, weight, weight])
-        for stage in range(self.cfg.H):
-            self.solver.cost_set(stage, 'W', stage_w)
+        for stage_index in range(self.cfg.H):
+            self.solver.cost_set(stage_index, 'W', stage_w)
         self.solver.cost_set(self.cfg.H, 'W', terminal_w)
         self._corridor_weights_active = active
 
-    def _read_controls(self, previous_control):
+    def _read_controls(self, previous_control, stage0_dt=None):
         """Reject unusable RTI output rather than retaining last drive command."""
         controls = self.solver.get_flat('u').reshape(self.cfg.H, 2)
         lower = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
@@ -320,28 +390,34 @@ class AcadosTracker:
         if (not np.isfinite(controls).all() or np.any(controls < lower - 1e-5)
                 or np.any(controls > upper + 1e-5)):
             raise RuntimeError('acados returned invalid or out-of-bounds controls')
-        steering = np.r_[previous_control[1], controls[:, 1]]
-        if np.any(np.abs(np.diff(steering)) > self.max_steer_rate * self.cfg.DT + 1e-5):
+        stage0_dt = self.cfg.DT if stage0_dt is None else stage0_dt
+        if abs(controls[0, 1] - previous_control[1]) > self.max_steer_rate * stage0_dt + 1e-5:
+            raise RuntimeError('acados stage-0 steering slew limit violated')
+        if np.any(np.abs(np.diff(controls[:, 1])) > self.max_steer_rate * self.cfg.DT + 1e-5):
             raise RuntimeError('acados steering slew limit violated')
         return np.clip(controls, lower, upper)
 
-    def solve(self, x0, states, controls, previous_control, reference=None, corridor=None):
+    def solve(self, x0, states, controls, previous_control, reference=None, corridor=None,
+              dt_cmd=None):
         """RTI from the MPPI warm start. corridor = (centers (H+1, 2), radii (H+1,)) or None.
 
         With a corridor, CORRIDOR_SQP_ITERS iterations: the first linearizes the
         ball at its center (zero gradient), the next ones enforce it.
         """
+        stage0_dt = self._resolve_stage0_dt(dt_cmd)
+        if corridor is not None:
+            corridor, _ = clamp_corridor_tail(corridor)
         with self.profiler.measure('mpc.prepare_reference'):
             initial, nominal, controls, targets = prepare_reference(
                 x0, states, controls, previous_control, self.cfg, reference)
         with self.profiler.measure('mpc.load_reference_and_limits'):
-            self._load_reference(initial, nominal, controls, targets)
+            self._load_reference(initial, nominal, controls, targets, stage0_dt)
         with self.profiler.measure('mpc.load_corridor_parameters_weights'):
             self._load_corridor(corridor, nominal)
         with self.profiler.measure('mpc.solve_total'):
             self._solve_iterations(1 if corridor is None else self.cfg.CORRIDOR_SQP_ITERS)
         with self.profiler.measure('mpc.read_controls'):
-            return self._read_controls(previous_control)
+            return self._read_controls(previous_control, stage0_dt)
 
     def _solve_iterations(self, count):
         """Time each RTI call; accumulate native stats across all calls this tick."""
