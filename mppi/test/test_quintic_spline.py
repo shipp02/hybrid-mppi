@@ -65,6 +65,18 @@ class QuinticSplineTest(unittest.TestCase):
                                           v0=0.5, max_accel=3.0)
         np.testing.assert_allclose(ref[:4, 3], [0.5, 0.65, 0.8, 0.95], atol=1e-6)
 
+    def test_host_sampler_matches_device_sampler(self):
+        spline = qs.fit_quintic_spline(circle_waypoints(jitter=0.02))
+        device_ref = np.asarray(qs.sample_quintic_reference(
+            RADIUS, 0.1, spline, 0.05, 20, v0=0.8, max_accel=3.0))
+        host_ref = qs.sample_quintic_reference_host(
+            RADIUS, 0.1, spline, 0.05, 20, v0=0.8, max_accel=3.0)
+        self.assertEqual(host_ref.dtype, np.float32)
+        np.testing.assert_allclose(host_ref[:, :2], device_ref[:, :2], atol=1e-4)
+        np.testing.assert_allclose(
+            np.angle(np.exp(1j * (host_ref[:, 2] - device_ref[:, 2]))), 0.0, atol=1e-4)
+        np.testing.assert_allclose(host_ref[:, 3], device_ref[:, 3], atol=1e-5)
+
 
 class QuinticControlStepTest(unittest.TestCase):
     def setUp(self):

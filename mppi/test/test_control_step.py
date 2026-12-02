@@ -21,9 +21,10 @@ sys.path.insert(0, str(SCRIPTS))
 def load_controller():
     path = SCRIPTS / 'mppi_node.py'
     tree = ast.parse(path.read_text(), filename=str(path))
-    allowed = {'dataclasses', 'functools', 'typing', 'time', 'jax', 'jax.numpy',
-               'numpy', 'utils', 'occupancy_grid', 'controller_config', 'dynamic_bicycle',
-               'selected_path_publisher', 'os', 'quintic_spline', 'corridor', 'stage_profiler'}
+    allowed = {'collections', 'dataclasses', 'functools', 'typing', 'time', 'threading',
+               'jax', 'jax.numpy', 'numpy', 'utils', 'occupancy_grid', 'controller_config',
+               'dynamic_bicycle', 'selected_path_publisher', 'os', 'quintic_spline',
+               'corridor', 'stage_profiler'}
     tree.body = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                  or isinstance(node, ast.ImportFrom) and node.module in allowed
@@ -47,8 +48,10 @@ class ControlStepTest(unittest.TestCase):
             width=2.0, height=2.0, resolution=0.2,
             num_beams=21, distance_cap=0.2, inflation_radius=0.1)
         x = np.linspace(0, 5, 51, dtype=np.float32)
-        self.course = jax.device_put(controller.make_course(
-            np.column_stack((x, x * 0, x * 0, x * 0 + 2))))
+        self.course = controller.make_course(
+            np.column_stack((x, x * 0, x * 0, x * 0 + 2)))
+        self.reference = jax.device_put(
+            controller.build_reference(jnp.array([0., 0., 0.1, 1.]), self.course, self.cfg))
         self.state = controller.ControllerState(
             jax.random.PRNGKey(7),
             jnp.full((self.cfg.H, self.cfg.NU), 0.05),
@@ -90,8 +93,9 @@ class ControlStepTest(unittest.TestCase):
                 for export_path in (False, True):
                     with self.subTest(covariance=covariance, elapsed=elapsed,
                                       reset=reset, export_path=export_path):
+                        host_ref = controller.build_reference(obs.x0, self.course, cfg)
                         result = controller.control_step(
-                            state, obs, self.course, self.grid, cfg, export_path=export_path)
+                            state, obs, host_ref, self.grid, cfg, export_path=export_path)
                         for actual, wanted in zip(result.state, expected):
                             np.testing.assert_allclose(actual, wanted, rtol=2e-5, atol=2e-5)
                         np.testing.assert_allclose(result.action, expected.U[0], atol=2e-5)
@@ -106,7 +110,7 @@ class ControlStepTest(unittest.TestCase):
 
     def test_resident_dispatch_requires_no_host_transfers(self):
         for export_path in (False, True):
-            args = (self.state, self.observation, self.course, self.grid, self.cfg)
+            args = (self.state, self.observation, self.reference, self.grid, self.cfg)
             jax.block_until_ready(controller.control_step(*args, export_path=export_path))
             with jax.transfer_guard('disallow'):
                 result = controller.control_step(*args, export_path=export_path)
@@ -115,6 +119,22 @@ class ControlStepTest(unittest.TestCase):
             self.assertEqual(result.selection_metrics.devices(), self.state.U.devices())
             self.assertEqual(result.selection_metrics.shape, (4,))
             self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
+
+    def test_raceline_size_change_does_not_recompile_control_step(self):
+        cfg = controller.replace(self.cfg, REFERENCE='quintic')
+        controller.control_step.clear_cache()
+        courses = []
+        for count in (21, 51, 137):
+            x = np.linspace(0, 10, count, dtype=np.float32)
+            # Closed loop with distinct consecutive points for quintic spline fitting.
+            theta = np.linspace(0, 2 * np.pi, count, endpoint=False, dtype=np.float32)
+            courses.append(controller.make_course(np.column_stack((
+                5 * np.cos(theta), 5 * np.sin(theta), theta + np.pi / 2, np.full_like(x, 2.0)))))
+        for index, course in enumerate(courses):
+            ref = controller.build_reference(self.observation.x0, course, cfg)
+            jax.block_until_ready(controller.control_step(
+                self.state, self.observation, ref, self.grid, cfg))
+            self.assertEqual(controller.control_step._cache_size(), 1, msg=f'index={index}')
 
 
 class DeviceSelectionTest(unittest.TestCase):

@@ -1,9 +1,11 @@
 #!/usr/bin/env python3
-from dataclasses import fields, replace
+from collections import deque
+from dataclasses import dataclass, fields, replace
 from controller_config import MPPIConfig
 from functools import partial
 from typing import NamedTuple
 import signal
+import threading
 import time
 
 import jax
@@ -19,8 +21,11 @@ from visualization_msgs.msg import Marker
 from rclpy.executors import ExternalShutdownException
 from std_msgs.msg import Float32
 from rclpy.signals import SignalHandlerOptions
-from utils import calc_interpolated_ref_trajectory_gpu, shift_sequence
-from quintic_spline import QuinticSpline, fit_quintic_spline, sample_quintic_reference
+from utils import calc_interpolated_ref_trajectory, calc_interpolated_ref_trajectory_gpu, shift_sequence
+from quintic_spline import (
+    QuinticSpline, fit_quintic_spline, sample_quintic_reference,
+    sample_quintic_reference_host,
+)
 import occupancy_grid as og
 from corridor import plan_corridor
 import dynamic_bicycle as db
@@ -616,15 +621,19 @@ def prepare_warm_start(state, observation, cfg):
 
 
 def build_reference(x0, course, cfg):
-    """Build a speed-ramped world-frame reference from the current pose."""
-    v0 = jnp.hypot(x0[3], x0[4]) if cfg.DYNAMICS == 'dynamic' else x0[3]
+    """Build a speed-ramped world-frame reference on host with fixed shape (H+1, 4)."""
+    x0_arr = np.asarray(x0, dtype=np.float64)
+    v0 = float(np.hypot(x0_arr[3], x0_arr[4]) if cfg.DYNAMICS == 'dynamic' else x0_arr[3])
     if isinstance(course, Course) and cfg.REFERENCE == 'quintic':
-        return sample_quintic_reference(
-            x0[0], x0[1], course.spline, cfg.DT, cfg.H, v0=v0, max_accel=cfg.MAX_ACCEL)
-    waypoints = course.waypoints if isinstance(course, Course) else course
+        return sample_quintic_reference_host(
+            float(x0_arr[0]), float(x0_arr[1]), course.spline,
+            cfg.DT, cfg.H, v0=v0, max_accel=cfg.MAX_ACCEL)
+    waypoints = np.asarray(course.waypoints if isinstance(course, Course) else course,
+                           dtype=np.float64)
     cx, cy, cyaw, cv = waypoints.T
-    return calc_interpolated_ref_trajectory_gpu(
-        x0[0], x0[1], cx, cy, cyaw, cv, cfg.DT, cfg.H, v0=v0, max_accel=cfg.MAX_ACCEL)
+    return calc_interpolated_ref_trajectory(
+        float(x0_arr[0]), float(x0_arr[1]), cx, cy, cyaw, cv,
+        cfg.DT, cfg.H, v0=v0, max_accel=cfg.MAX_ACCEL).astype(np.float32)
 
 
 def optimize_controls(state, observation, reference, grid, cfg, export_top_paths=False):
@@ -666,29 +675,29 @@ def advance_obstacle_grid(grid, observation):
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
-def control_step(state, observation, course, grid, cfg, *, export_path=False,
+def control_step(state, observation, reference, grid, cfg, *, export_path=False,
                  export_top_paths=False, scan_pose=None):
-    """One compiled dispatch; helpers preserve domain responsibility boundaries."""
+    """One compiled dispatch; fixed-shape reference avoids recompiling on raceline edits."""
     state = prepare_warm_start(state, observation, cfg)
     grid = advance_obstacle_grid(grid, observation)
-    reference = build_reference(observation.x0, course, cfg)
+    reference = jnp.asarray(reference, dtype=jnp.float32)
     solution = optimize_controls(state, observation, reference, grid, cfg, export_top_paths)
     return select_control_outputs(solution, observation, reference, grid, cfg, export_path)
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_top_paths"))
-def tracking_control_step(state, observation, course, grid, cfg, *, export_top_paths=False,
+def tracking_control_step(state, observation, reference, grid, cfg, *, export_top_paths=False,
                           scan_pose=None):
     """Keep optimization on device; export only selected nominal, never sample batch."""
     result = control_step(
-        state, observation, course, grid, cfg, export_top_paths=export_top_paths,
+        state, observation, reference, grid, cfg, export_top_paths=export_top_paths,
         scan_pose=scan_pose)
     nominal = simulate(observation.x0, result.state.U, cfg)
     return result, nominal
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_top_paths"))
-def corridor_control_step(state, observation, course, grid, cfg, scan_pose, *,
+def corridor_control_step(state, observation, reference, grid, cfg, scan_pose, *,
                           export_top_paths=False):
     """Build MPPI plan and clearance corridor for control smoothing on the host.
 
@@ -698,7 +707,7 @@ def corridor_control_step(state, observation, course, grid, cfg, scan_pose, *,
     a delay-compensated state).
     """
     result, nominal = tracking_control_step(
-        state, observation, course, grid, cfg, export_top_paths=export_top_paths,
+        state, observation, reference, grid, cfg, export_top_paths=export_top_paths,
         scan_pose=scan_pose)
     corridor = plan_corridor(nominal, scan_pose, result.grid, cfg)
     return result._replace(reference=nominal), nominal, corridor
@@ -777,14 +786,15 @@ def config_value(name, default, value):
     return type(default)(value)
 
 
-def kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, cfg):
+def kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, cfg, dt=None):
     """Next speed setpoint: the planned acceleration integrated on the last setpoint.
 
     Integrating on the measured speed stalls at rest: accel * DT (at most 0.15 m/s) is
     too little for the motor to start the car, so the measured speed never rises. The
     lead limit keeps the setpoint near the real speed when the car is blocked or slips.
     """
-    setpoint = min(previous_setpoint + accel * cfg.DT, measured_speed + cfg.MAX_SPEED_LEAD)
+    step = cfg.DT if dt is None else dt
+    setpoint = min(previous_setpoint + accel * step, measured_speed + cfg.MAX_SPEED_LEAD)
     return float(np.clip(setpoint, cfg.MIN_SPEED, cfg.MAX_SPEED))
 
 
@@ -855,6 +865,226 @@ class SentSteeringHistory:
         return prefix
 
 
+def export_occupancy_grid(path_publisher, grid, last_export, now_ns):
+    """Export raw occupancy cells at debug rate without blocking control."""
+    current = time.monotonic()
+    if last_export is not None and current - last_export < PUBLISH_PERIOD:
+        return last_export
+    path_publisher.occupancy_grid.try_record(
+        *jax.device_get((grid.occ, grid.origin_m)), now_ns)
+    return current
+
+
+def export_corridor(path_publisher, corridor, last_export, now_ns):
+    """Export newest corridor balls at 2 Hz; retain last timestamp on contention."""
+    if corridor is None:
+        return last_export
+    current = now_ns * 1e-9
+    if last_export is not None and current - last_export < PUBLISH_PERIOD:
+        return last_export
+    if path_publisher.corridor.try_record(corridor, now_ns):
+        return current
+    return last_export
+
+
+def export_top_paths(path_publisher, top_paths, last_export, now_ns):
+    """Export top sampled paths at debug rate without blocking control."""
+    if top_paths is None:
+        return last_export
+    current = time.monotonic()
+    if last_export is not None and current - last_export < PUBLISH_PERIOD:
+        return last_export
+    path_publisher.top_paths.try_record(jax.device_get(top_paths), now_ns)
+    return current
+
+
+@dataclass(frozen=True)
+class CorridorPlanSnapshot:
+    """Latest complete MPPI plan snapshot copied to host memory."""
+    states: np.ndarray
+    controls: np.ndarray
+    corridor: tuple
+    plan_mono: float
+    plan_stamp_ns: int
+    sequence: int
+    selection_metrics: object
+    planning_ms: float
+
+
+class AsyncMetricRecorder:
+    """Bounded per-window distributions (mean/p90/p95/max) and counters."""
+
+    def __init__(self, capacity=256):
+        self._series = {
+            name: deque(maxlen=capacity)
+            for name in ('plan_age_ms', 'odom_age_ms', 'plan_ms', 'mpc_ms', 'mpc_period_ms')
+        }
+        self._k0_shifts = deque(maxlen=capacity)
+        self.tail_clamps = 0
+        self.fallbacks = 0
+
+    def record(self, name, value):
+        if np.isfinite(value):
+            self._series[name].append(float(value))
+
+    def record_shift(self, k0, tail_clamped):
+        self._k0_shifts.append(int(k0))
+        if tail_clamped:
+            self.tail_clamps += 1
+
+    def format_summary(self):
+        parts = []
+        for name, values in self._series.items():
+            if not values:
+                continue
+            arr = np.asarray(values, dtype=float)
+            parts.append(
+                f'{name}[n={arr.size}]={arr.mean():.2f}/'
+                f'{np.percentile(arr, 90):.2f}/{np.percentile(arr, 95):.2f}/{arr.max():.2f}'
+            )
+            values.clear()
+        if self._k0_shifts:
+            shifts = np.asarray(self._k0_shifts, dtype=int)
+            parts.append(f'k0_max={shifts.max()}')
+            self._k0_shifts.clear()
+        parts.append(f'tail_clamps={self.tail_clamps}')
+        parts.append(f'fallbacks={self.fallbacks}')
+        self.tail_clamps = 0
+        self.fallbacks = 0
+        return '; '.join(parts)
+
+
+class AsyncCorridorPlanner:
+    """Single background MPPI thread publishing latest-only copied plan snapshots."""
+
+    def __init__(self, control_state, grid, course, cfg, *, plan_fn=None,
+                 path_publisher=None, publish_selected=False, publish_grid=False,
+                 publish_corridor=False, publish_top_paths=False):
+        self.control_state = control_state
+        self.grid = grid
+        self.course = course
+        self.cfg = cfg
+        self._plan_fn = corridor_control_step if plan_fn is None else plan_fn
+        self._path_publisher = path_publisher
+        self._publish_selected = publish_selected
+        self._publish_grid = publish_grid
+        self._publish_corridor = publish_corridor
+        self._publish_top_paths = publish_top_paths
+        self._last_grid_export = None
+        self._last_corridor_export = None
+        self._last_top_export = None
+
+        self._condition = threading.Condition()
+        self._pending = None
+        self._latest_plan = None
+        self._error = None
+        self._stop = False
+        self._sequence = 0
+        self._last_plan_mono = None
+        self._thread = threading.Thread(
+            target=self._run, name='mppi_async_planner', daemon=True)
+
+    def start(self):
+        if not self._thread.is_alive():
+            self._thread.start()
+
+    def set_course(self, course):
+        """Swap the host raceline without triggering any JAX recompilation."""
+        with self._condition:
+            self.course = course
+
+    def submit(self, observation, last_action, scan_pose, now_ns):
+        """Queue latest observation without blocking; preserve unconsumed reset flags."""
+        action_copy = np.array(last_action, dtype=float, copy=True)
+        pose_copy = np.asarray(scan_pose, dtype=np.float32).copy()
+        with self._condition:
+            if self._pending is not None and bool(self._pending[0].reset) and not bool(observation.reset):
+                observation = observation._replace(reset=np.bool_(True))
+            self._pending = (observation, action_copy, pose_copy, int(now_ns))
+            self._condition.notify()
+
+    def latest_plan(self):
+        """Return newest completed plan snapshot, or raise if the planner failed."""
+        with self._condition:
+            if self._error is not None:
+                raise self._error
+            return self._latest_plan
+
+    def stop(self, timeout=2.0):
+        with self._condition:
+            self._stop = True
+            self._condition.notify_all()
+        if self._thread.is_alive():
+            self._thread.join(timeout=timeout)
+
+    def _run(self):
+        while True:
+            with self._condition:
+                while not self._stop and self._pending is None:
+                    self._condition.wait()
+                if self._stop:
+                    return
+                item = self._pending
+                self._pending = None
+            try:
+                snapshot = self._step_once(*item)
+            except Exception as exc:  # propagate to main command authority on next read
+                with self._condition:
+                    self._error = exc
+                    self._stop = True
+                return
+            with self._condition:
+                self._latest_plan = snapshot
+
+    def _step_once(self, observation, last_action, scan_pose, now_ns):
+        plan_start = time.monotonic()
+        planning_x0 = np.asarray(
+            compensate_delay(observation.x0, last_action, self.cfg), dtype=np.float32)
+        elapsed = (
+            float(observation.elapsed)
+            if self._last_plan_mono is None
+            else float(np.clip(plan_start - self._last_plan_mono, 0.0, self.cfg.DT))
+        )
+        planning = observation._replace(x0=planning_x0, elapsed=np.float32(elapsed))
+        with self._condition:
+            course = self.course
+        reference = build_reference(planning_x0, course, self.cfg)
+        result, nominal, corridor = self._plan_fn(
+            self.control_state, planning, reference, self.grid, self.cfg,
+            scan_pose, export_top_paths=self._publish_top_paths)
+        states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
+        self.control_state, self.grid = result.state, result.grid
+        self._last_plan_mono = plan_start
+        self._record_visualizations(states, corridor_host, result.top_paths, now_ns)
+        self._sequence += 1
+        planning_ms = (time.monotonic() - plan_start) * 1e3
+        return CorridorPlanSnapshot(
+            np.asarray(states, dtype=float),
+            np.asarray(controls, dtype=float),
+            tuple(np.asarray(part, dtype=float) for part in corridor_host),
+            plan_start,
+            now_ns,
+            self._sequence,
+            result.selection_metrics,
+            planning_ms,
+        )
+
+    def _record_visualizations(self, states, corridor, top_paths, now_ns):
+        if self._path_publisher is None:
+            return
+        if self._publish_grid:
+            self._last_grid_export = export_occupancy_grid(
+                self._path_publisher, self.grid, self._last_grid_export, now_ns)
+        if self._publish_corridor:
+            self._last_corridor_export = export_corridor(
+                self._path_publisher, corridor, self._last_corridor_export, now_ns)
+        if self._publish_selected:
+            self._path_publisher.history.try_record(states[:, :2], now_ns)
+        if self._publish_top_paths:
+            self._last_top_export = export_top_paths(
+                self._path_publisher, top_paths, self._last_top_export, now_ns)
+
+
 class MPPI(Node):
     """
     Implement Kinematic MPPI on the car
@@ -894,7 +1124,12 @@ class MPPI(Node):
         if self.tracker is not None:
             self.tracker.profiler = self.profiler
         self._last_tracker_action = np.zeros(2)
+        self._last_tracker_action_mono = None
         self._last_drive_command = np.zeros(2)  # [steering, speed setpoint]
+        self._async_planner = None
+        self._async_stats = AsyncMetricRecorder()
+        self._last_mpc_solve_mono = None
+        self._latest_odom_mono = None
 
         self.control_state = ControllerState(
             jax.random.PRNGKey(0),
@@ -982,10 +1217,10 @@ class MPPI(Node):
         yaw = np.append(yaw, yaw[-1])
         # reference must not outrun the car, or the x/y targets run ahead and cut corners
         self.waypoints[:, 3] = np.minimum(self.waypoints[:, 3], self.config.MAX_SPEED)
-        # Fixed course geometry: fit the spline once, upload once.
-        self.course = jax.device_put(make_course(np.column_stack((
+        # Fixed course geometry on host: changing raceline size never recompiles JAX.
+        self.course = make_course(np.column_stack((
             self.waypoints[:, :2], yaw, self.waypoints[:, 3],
-        ))), self.device)
+        )))
 
         self.declare_parameter('publish_top_paths', False)
         self.publish_top_paths_enabled = self.get_parameter('publish_top_paths').value
@@ -1114,8 +1349,9 @@ class MPPI(Node):
                              if self.config.steering_delay_steps else None),
         )
         if self.tracker is None:
+            reference = build_reference(observation.x0, self.course, self.config)
             result = control_step(
-                self.control_state, observation, self.course, self.grid,
+                self.control_state, observation, reference, self.grid,
                 self.config, export_path=self.publish_selected_paths_enabled,
                 export_top_paths=self.publish_top_paths_enabled)
         else:
@@ -1146,7 +1382,13 @@ class MPPI(Node):
             self._sensor_reset = True
         self._pose_source = source
         self._latest_odom_stamp = msg.header.stamp
+        self._latest_odom_mono = time.monotonic()
         self._odom_child_frame = msg.child_frame_id if msg.child_frame_id else 'odom'
+        if self._is_async_corridor() and self.grid is not None:
+            min_period = 0.9 / self.config.CORRIDOR_MPC_RATE_HZ
+            if (self._last_mpc_solve_mono is None
+                    or (self._latest_odom_mono - self._last_mpc_solve_mono) >= min_period):
+                self._async_mpc_tick(self.get_clock().now())
 
     def _create_map_obstacle_debug(self):
         """Keep optional CPU perception outside the collision/compute path."""
@@ -1230,16 +1472,41 @@ class MPPI(Node):
         self._grid_frames = frames
         return True
 
+    def _is_async_corridor(self):
+        return (getattr(self, 'tracker', None) is not None
+                and getattr(self, 'tracker_reference', None) == 'corridor'
+                and self.config.CORRIDOR_ASYNC)
+
+    def _ensure_async_planner(self):
+        if self._async_planner is None:
+            self._async_planner = AsyncCorridorPlanner(
+                self.control_state,
+                self.grid,
+                self.course,
+                self.config,
+                path_publisher=getattr(self, 'path_publisher', None),
+                publish_selected=self.publish_selected_paths_enabled,
+                publish_grid=self.publish_occupancy_grid_enabled,
+                publish_corridor=self.publish_corridor_enabled,
+                publish_top_paths=self.publish_top_paths_enabled,
+            )
+            self._async_planner.start()
+        return self._async_planner
+
     def control_callback(self):
         now = self.get_clock().now()
+        if self._is_async_corridor():
+            self._async_watchdog_tick(now)
+            return
         observation = self._prepare_control_observation(now)
         if observation is None:
             return
         control_start = time.perf_counter()
         if self.tracker is None:
+            reference = build_reference(observation.x0, self.course, self.config)
             with self.profiler.measure('gpu.direct_complete'):
                 result = control_step(
-                    self.control_state, observation, self.course, self.grid,
+                    self.control_state, observation, reference, self.grid,
                     self.config, export_path=self.publish_selected_paths_enabled,
                     export_top_paths=self.publish_top_paths_enabled)
                 self.profiler.wait(result)
@@ -1305,23 +1572,106 @@ class MPPI(Node):
 
     def _plan_for_tracker(self, planning, scan_pose):
         """One compiled dispatch: MPPI, plus the corridor in corridor mode."""
+        reference = build_reference(planning.x0, self.course, self.config)
         if self.tracker_reference == 'corridor':
             return corridor_control_step(
-                self.control_state, planning, self.course, self.grid, self.config,
+                self.control_state, planning, reference, self.grid, self.config,
                 np.asarray(scan_pose, dtype=np.float32),
                 export_top_paths=self.publish_top_paths_enabled)
         result, nominal = tracking_control_step(
-            self.control_state, planning, self.course, self.grid, self.config,
+            self.control_state, planning, reference, self.grid, self.config,
             export_top_paths=self.publish_top_paths_enabled,
             scan_pose=np.asarray(scan_pose, dtype=np.float32))
         return result, nominal, None
 
     def _feed_back_smoothed(self, tracked, corridor):
         """Corridor mode (paper Alg. 1): the smoothed sequence is the next MPPI mean."""
-        if corridor is None:
+        if corridor is None or self.config.CORRIDOR_ASYNC or not self.config.CORRIDOR_FEEDBACK:
             return
         self.control_state = self.control_state._replace(
             U=jnp.asarray(tracked, dtype=self.control_state.U.dtype))
+
+    def _async_watchdog_tick(self, now):
+        """Handle startup warmup, missing/stalled sensors, and 1 Hz stats in async mode."""
+        observation = self._prepare_control_observation(now)
+        if observation is None:
+            return
+        odom_mono = getattr(self, '_latest_odom_mono', None)
+        if odom_mono is not None and (time.monotonic() - odom_mono) > max(2.0 * self.config.DT, 0.2):
+            self._publish_stop(now)
+            return
+        planner = self._ensure_async_planner()
+        try:
+            snapshot = planner.latest_plan()
+        except Exception as exc:
+            self.get_logger().error(f'Async MPPI planner failed: {exc}', throttle_duration_sec=1.0)
+            self._publish_stop(now)
+            return
+        if snapshot is None:
+            planner.submit(observation, self._last_tracker_action, observation.x0, now.nanoseconds)
+            self._publish_stop(now)
+        self._log_control_stats(time.perf_counter(), record_sample=False)
+
+    def _async_mpc_tick(self, now):
+        """Solve MPC at odometry rate using the latest time-shifted MPPI corridor."""
+        observation = self._prepare_control_observation(now)
+        if observation is None:
+            return
+        control_start = time.perf_counter()
+        planner = self._ensure_async_planner()
+        planner.submit(observation, self._last_tracker_action, observation.x0, now.nanoseconds)
+        try:
+            snapshot = planner.latest_plan()
+        except Exception as exc:
+            self.get_logger().error(f'Async MPPI planner failed: {exc}', throttle_duration_sec=1.0)
+            self._async_stats.fallbacks += 1
+            self._publish_stop(now)
+            return
+        if snapshot is None:
+            self._publish_stop(now)
+            return
+
+        from acados_tracker import align_corridor_horizon
+        solve_mono = time.monotonic()
+        dt_plan = max(0.0, solve_mono - snapshot.plan_mono)
+        last_action_mono = getattr(self, '_last_tracker_action_mono', None)
+        dt_cmd = (
+            self.config.DT if last_action_mono is None
+            else float(np.clip(solve_mono - last_action_mono, 1e-4, self.config.DT))
+        )
+        planning_x0 = np.asarray(
+            compensate_delay(observation.x0, self._last_tracker_action, self.config),
+            dtype=np.float32,
+        )
+        try:
+            states, controls, corridor, k0, first_invalid = align_corridor_horizon(
+                snapshot.states, snapshot.controls, snapshot.corridor, dt_plan, self.config)
+            with self.profiler.measure('mpc.total'):
+                tracked = self.tracker.solve(
+                    planning_x0, states, controls, self._last_tracker_action,
+                    reference=states, corridor=corridor, dt_cmd=dt_cmd)
+        except (RuntimeError, ValueError) as exc:
+            self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
+            self._async_stats.fallbacks += 1
+            with self.profiler.measure('host.stop_publish'):
+                self._publish_stop(now)
+            return
+
+        self._last_tracker_action = tracked[0].copy()
+        self._last_tracker_action_mono = time.monotonic()
+        if self._last_mpc_solve_mono is not None:
+            self._async_stats.record('mpc_period_ms', (solve_mono - self._last_mpc_solve_mono) * 1e3)
+        self._last_mpc_solve_mono = solve_mono
+        with self.profiler.measure('host.drive_publish'):
+            self._publish_drive(tracked[0], observation.x0, now, dt=dt_cmd)
+        self._async_stats.record('plan_age_ms', dt_plan * 1e3)
+        self._async_stats.record('odom_age_ms', stamp_age_ms(now.nanoseconds, self._latest_odom_stamp))
+        self._async_stats.record('plan_ms', snapshot.planning_ms)
+        self._async_stats.record('mpc_ms', (time.perf_counter() - control_start) * 1e3)
+        self._async_stats.record_shift(k0, first_invalid is not None)
+        with self.profiler.measure('host.metrics'):
+            self._publish_metrics(observation, control_start, now, snapshot.selection_metrics)
+        self._log_control_stats(control_start)
 
     def _prepare_control_observation(self, now):
         """Validate sensors and compute host-side timing/reset policy."""
@@ -1406,46 +1756,36 @@ class MPPI(Node):
         """Export only raw cells at debug rate; child builds the ROS message."""
         if not self.publish_occupancy_grid_enabled:
             return
-        current = time.monotonic()
-        if self.last_grid_export is not None and current - self.last_grid_export < PUBLISH_PERIOD:
-            return
-        self.last_grid_export = current
-        self.path_publisher.occupancy_grid.try_record(
-            *jax.device_get((self.grid.occ, self.grid.origin_m)), now.nanoseconds)
+        self.last_grid_export = export_occupancy_grid(
+            self.path_publisher, self.grid, self.last_grid_export, now.nanoseconds)
 
     def _publish_corridor(self, corridor, now):
         """Throttle bounded host snapshots; sidecar owns circle construction/ROS."""
         if not self.publish_corridor_enabled or corridor is None:
             return
-        current = now.nanoseconds * 1e-9
-        if (self.last_corridor_export is not None
-                and current - self.last_corridor_export < PUBLISH_PERIOD):
-            return
-        if self.path_publisher.corridor.try_record(corridor, now.nanoseconds):
-            self.last_corridor_export = current
+        self.last_corridor_export = export_corridor(
+            self.path_publisher, corridor, self.last_corridor_export, now.nanoseconds)
 
     def _publish_top_paths(self, top_paths, now):
         """Read back bounded diagnostics; child owns all debug ROS work."""
         if top_paths is None:
             return
-        current = time.monotonic()
-        if self.last_debug_export is not None and current - self.last_debug_export < PUBLISH_PERIOD:
-            return
-        self.last_debug_export = current
-        self.path_publisher.top_paths.try_record(jax.device_get(top_paths), now.nanoseconds)
+        self.last_debug_export = export_top_paths(
+            self.path_publisher, top_paths, self.last_debug_export, now.nanoseconds)
 
-    def _publish_drive(self, action, x0, now):
+    def _publish_drive(self, action, x0, now, dt=None):
         drive_msg = AckermannDriveStamped()
         drive_msg.header.stamp = now.to_msg()
         drive_msg.drive.steering_angle = float(action[1])
+        step = self.config.DT if dt is None else dt
 
         if self.config.DYNAMICS == 'dynamic':
             # x0[7] is the previous setpoint, exactly as the dynamic rollout integrates it.
-            target_speed = np.clip(x0[7] + float(action[0]) * self.config.DT,
+            target_speed = np.clip(x0[7] + float(action[0]) * step,
                                    self.config.MIN_SPEED, self.config.MAX_SPEED)
         else:
             target_speed = kinematic_speed_setpoint(
-                self._last_drive_command[1], x0[3], float(action[0]), self.config)
+                self._last_drive_command[1], x0[3], float(action[0]), self.config, dt=step)
 
         drive_msg.drive.speed = float(target_speed)
         self._send_drive_command(drive_msg)
@@ -1457,17 +1797,18 @@ class MPPI(Node):
         if publish_stamp is not None:
             self._steering_history.record(publish_stamp.nanoseconds, msg.drive.steering_angle)
 
-    def _log_control_stats(self, start):
+    def _log_control_stats(self, start, record_sample=True):
         """Wall-clock hot-path timings, synchronized by the selected-action readback.
 
         Includes drive publication and optional selected-XY readback/copy. Excludes input
         checks, TF lookup, warmup, skipped ticks, and this summary's logging cost.
         """
         end = time.perf_counter()
-        self._control_latencies.append(end - start)
-        if self._last_control_start is not None:
-            self._control_periods.append(start - self._last_control_start)
-        self._last_control_start = start
+        if record_sample:
+            self._control_latencies.append(end - start)
+            if self._last_control_start is not None:
+                self._control_periods.append(start - self._last_control_start)
+            self._last_control_start = start
         if self._stats_window_start is None:
             self._stats_window_start = start
         if end - self._stats_window_start < 1.0:
@@ -1475,20 +1816,30 @@ class MPPI(Node):
 
         latency_ms = np.asarray(self._control_latencies) * 1e3
         period_ms = np.asarray(self._control_periods) * 1e3
-        overruns = np.count_nonzero(latency_ms > self.config.DT * 1e3)
+        budget_ms = (1e3 / self.config.CORRIDOR_MPC_RATE_HZ
+                     if self._is_async_corridor() else self.config.DT * 1e3)
+        overruns = np.count_nonzero(latency_ms > budget_ms) if latency_ms.size else 0
+        latency_stats = (
+            f'{latency_ms.mean():.2f}/{np.percentile(latency_ms, 95):.2f}/{latency_ms.max():.2f}'
+            if latency_ms.size else 'n/a'
+        )
         period_stats = (
             f'{period_ms.mean():.2f}/{np.percentile(period_ms, 95):.2f}/{period_ms.max():.2f}'
             if period_ms.size else 'n/a'
         )
         self.get_logger().info(
             f'Control loop: n={latency_ms.size}, '
-            f'latency ms mean/p95/max={latency_ms.mean():.2f}/'
-            f'{np.percentile(latency_ms, 95):.2f}/{latency_ms.max():.2f}, '
+            f'latency ms mean/p95/max={latency_stats}, '
             f'period ms mean/p95/max={period_stats}, '
-            f'latency > {self.config.DT * 1e3:.1f} ms: {overruns}/{latency_ms.size}, '
+            f'latency > {budget_ms:.1f} ms: {overruns}/{latency_ms.size}, '
             f'publish_selected_paths={self.publish_selected_paths_enabled}, '
             f'publish_top_paths={self.publish_top_paths_enabled}'
         )
+        if self._is_async_corridor():
+            async_summary = self._async_stats.format_summary()
+            if async_summary:
+                self.get_logger().info(
+                    f'Async corridor ms mean/p90/p95/max: {async_summary}')
         self.profiler.log_summary(self.get_logger())
         self._control_latencies.clear()
         self._control_periods.clear()
@@ -1496,6 +1847,7 @@ class MPPI(Node):
 
     def _publish_stop(self, stamp):
         self._last_tracker_action = np.zeros(2)
+        self._last_tracker_action_mono = None
         msg = AckermannDriveStamped()
         msg.header.stamp = stamp.to_msg()
         msg.drive.speed = 0.0
@@ -1511,7 +1863,9 @@ class MPPI(Node):
             time.sleep(0.01)
 
     def destroy_node(self):
-        """Release the optional publisher process before shutting down ROS."""
+        """Stop async planner before closing the publisher process and ROS node."""
+        if getattr(self, '_async_planner', None) is not None:
+            self._async_planner.stop()
         if self.path_publisher is not None:
             self.path_publisher.close()
         return super().destroy_node()

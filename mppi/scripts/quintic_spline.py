@@ -119,3 +119,60 @@ def sample_quintic_reference(x, y, spline, dt, H, v0=None, max_accel=None):
     s, speeds = _advance_along(spline, s0, dt, H, v0, max_accel)
     position, yaw = evaluate_pose(spline, s)
     return jnp.column_stack((position, yaw, speeds))
+
+
+def _locate_host(spline, s):
+    """Host NumPy counterpart of _locate for fixed-shape reference sampling."""
+    knots = np.asarray(spline.knots, dtype=np.float64)
+    s_mod = np.mod(s, knots[-1])
+    segment = np.clip(np.searchsorted(knots, s_mod, side='right') - 1,
+                      0, spline.coeffs.shape[0] - 1)
+    return segment, s_mod - knots[segment]
+
+
+def _project_onto_spline_host(spline, point):
+    start = np.asarray(spline.coeffs[:, 0, :], dtype=np.float64)
+    knots = np.asarray(spline.knots, dtype=np.float64)
+    chord = np.roll(start, -1, axis=0) - start
+    t = np.clip(np.sum((point - start) * chord, axis=1)
+                / np.sum(chord ** 2, axis=1), 0.0, 1.0)
+    distance = np.linalg.norm(start + t[:, None] * chord - point, axis=1)
+    nearest = int(np.argmin(distance))
+    return float(knots[nearest] + t[nearest] * (knots[nearest + 1] - knots[nearest]))
+
+
+def _speed_at_host(spline, s):
+    knots = np.asarray(spline.knots, dtype=np.float64)
+    speeds = np.asarray(spline.speed, dtype=np.float64)
+    segment, tau = _locate_host(spline, s)
+    next_segment = 0 if segment + 1 == speeds.shape[0] else segment + 1
+    fraction = tau / (knots[segment + 1] - knots[segment])
+    return float(speeds[segment] + fraction * (speeds[next_segment] - speeds[segment]))
+
+
+def sample_quintic_reference_host(x, y, spline, dt, H, v0=None, max_accel=None):
+    """Host NumPy reference [x, y, yaw, v] of shape (H+1, 4), independent of N."""
+    s_values = np.empty(H + 1, dtype=np.float64)
+    speeds = np.empty(H + 1, dtype=np.float64)
+    s = _project_onto_spline_host(spline, np.array([float(x), float(y)], dtype=np.float64))
+    speed = _speed_at_host(spline, s)
+    if v0 is not None and max_accel is not None:
+        speed = min(speed, float(v0))
+    s_values[0] = s
+    speeds[0] = speed
+    for i in range(1, H + 1):
+        s = s + speed * dt
+        speed = _speed_at_host(spline, s)
+        if v0 is not None and max_accel is not None:
+            speed = min(speed, float(v0) + float(max_accel) * i * dt)
+        s_values[i] = s
+        speeds[i] = speed
+    coeffs = np.asarray(spline.coeffs, dtype=np.float64)
+    segment, tau = _locate_host(spline, s_values)
+    c = coeffs[segment]
+    powers = tau[:, None] ** np.arange(6)
+    position = np.einsum('nk,nkd->nd', powers, c)
+    slope_powers = np.arange(1, 6) * tau[:, None] ** np.arange(5)
+    tangent = np.einsum('nk,nkd->nd', slope_powers, c[:, 1:, :])
+    yaw = np.arctan2(tangent[:, 1], tangent[:, 0])
+    return np.column_stack((position, yaw, speeds)).astype(np.float32)

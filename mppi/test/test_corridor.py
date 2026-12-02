@@ -358,6 +358,132 @@ class NodeCorridorTest(unittest.TestCase):
         node._publish_drive.assert_not_called()
         np.testing.assert_array_equal(node.control_state.U, 0.)
 
+    def test_feedback_flag_and_async_mode_skip_warm_start_feedback(self):
+        for override in (dict(CORRIDOR_FEEDBACK=False), dict(CORRIDOR_ASYNC=True)):
+            node = self.make_node()
+            node.config = c.MPPIConfig(H=2, **override)
+            node._feed_back_smoothed(np.array([[0.5, 0.1], [0.4, 0.2]]),
+                                     (np.zeros((3, 2)), np.full(3, .5)))
+            np.testing.assert_array_equal(node.control_state.U, 0.)
+
+    def test_kinematic_speed_setpoint_scales_with_command_interval(self):
+        cfg = c.MPPIConfig(MAX_SPEED=6., DT=0.05)
+        self.assertAlmostEqual(c.kinematic_speed_setpoint(1.0, 1.0, 2.0, cfg, dt=0.02), 1.04)
+
+
+class AsyncCorridorTest(unittest.TestCase):
+    def test_async_planner_coalesces_submissions_preserves_reset_and_records_viz(self):
+        import threading
+        import time
+        import types
+
+        cfg = c.MPPIConfig(H=2, DT=0.05, CORRIDOR_ASYNC=True)
+        state = c.ControllerState(jax.random.PRNGKey(0), jnp.zeros((2, 2)), jnp.ones((2, 2)))
+        grid = Mock(occ=np.zeros((2, 2), dtype=np.float32), origin_m=np.zeros(2))
+        path_publisher = Mock()
+        path_publisher.corridor.try_record.return_value = True
+        started = threading.Event()
+        release = threading.Event()
+        observed_resets = []
+
+        def fake_plan(ctrl_state, planning, course, current_grid, plan_cfg, scan_pose, *,
+                      export_top_paths=False):
+            observed_resets.append(bool(planning.reset))
+            started.set()
+            release.wait(timeout=2.0)
+            nominal = np.zeros((plan_cfg.H + 1, 4), dtype=np.float32)
+            nominal[:, 0] = np.arange(plan_cfg.H + 1, dtype=np.float32)
+            nominal[:, 3] = 1.5
+            corridor = (nominal[:, :2].copy(), np.full(plan_cfg.H + 1, 0.4, dtype=np.float32))
+            result = c.ControlResult(ctrl_state, current_grid, jnp.zeros(2), None,
+                                     selection_metrics=np.array([1, 0, 0, 0]))
+            return result, nominal, corridor
+
+        x = np.linspace(0., 5., 20, dtype=np.float32)
+        course = np.column_stack((x, np.zeros_like(x), np.zeros_like(x), np.full_like(x, 1.5)))
+        planner = c.AsyncCorridorPlanner(
+            state, grid, course, cfg, plan_fn=fake_plan, path_publisher=path_publisher,
+            publish_selected=True, publish_corridor=True)
+        planner.start()
+        try:
+            obs1 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, False)
+            obs2 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, True)
+            obs3 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, False)
+            planner.submit(obs1, np.zeros(2), obs1.x0, 100_000_000)
+            self.assertTrue(started.wait(timeout=2.0))
+            planner.submit(obs2, np.zeros(2), obs2.x0, 200_000_000)
+            planner.submit(obs3, np.zeros(2), obs3.x0, 300_000_000)
+            release.set()
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline:
+                snap = planner.latest_plan()
+                if snap is not None and snap.sequence >= 2:
+                    break
+                time.sleep(0.01)
+            snap = planner.latest_plan()
+            self.assertIsNotNone(snap)
+            self.assertEqual(snap.sequence, 2)
+            self.assertEqual(observed_resets, [False, True])
+            self.assertEqual(path_publisher.history.try_record.call_count, 2)
+            path_publisher.corridor.try_record.assert_called_once()
+        finally:
+            release.set()
+            planner.stop()
+
+    def test_async_mpc_tick_aligns_horizon_publishes_drive_and_stops_on_invalid_start(self):
+        import time
+        import types
+
+        node = object.__new__(c.MPPI)
+        node.config = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_ASYNC=True, CORRIDOR_MAX_SHIFT_STEPS=2)
+        node.tracker_reference = 'corridor'
+        node.tracker = Mock()
+        node.tracker.solve.return_value = np.array([[1.0, 0.1], [0.5, 0.05], [0.0, 0.0]])
+        node._last_tracker_action = np.zeros(2)
+        node._last_tracker_action_mono = time.monotonic() - 0.02
+        node._last_drive_command = np.array([0.0, 1.0])
+        node._last_mpc_solve_mono = None
+        node._latest_odom_stamp = None
+        node._latest_scan = types.SimpleNamespace(stamp=None)
+        node._control_latencies = []
+        node._control_periods = []
+        node._last_control_start = None
+        node._stats_window_start = None
+        node._async_stats = c.AsyncMetricRecorder()
+        node.profiler = c.StageProfiler(False)
+        node.waypoints = np.array([[0., 0., 0., 2.]])
+        node.metrics = Mock()
+        node._publish_drive = Mock()
+        node._publish_stop = Mock()
+        node.get_logger = Mock()
+        obs = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, False)
+        node._prepare_control_observation = Mock(return_value=obs)
+
+        states = np.column_stack((np.arange(4.), np.zeros(4), np.zeros(4), np.full(4, 2.)))
+        controls = np.zeros((3, 2))
+        snapshot = c.CorridorPlanSnapshot(
+            states, controls, (states[:, :2].copy(), np.full(4, 0.4)),
+            time.monotonic() - 0.06, 1_000_000_000, 1, np.array([1, 0, 0, 0]), 5.0)
+        node._async_planner = Mock()
+        node._async_planner.latest_plan.return_value = snapshot
+
+        node._async_mpc_tick(types.SimpleNamespace(nanoseconds=1_060_000_000))
+        solve_args = node.tracker.solve.call_args.args
+        solve_kwargs = node.tracker.solve.call_args.kwargs
+        np.testing.assert_allclose(solve_args[1][:, 0], [1., 2., 3., 3.])
+        self.assertLessEqual(solve_kwargs['dt_cmd'], 0.05)
+        self.assertGreater(solve_kwargs['dt_cmd'], 0.0)
+        node._publish_drive.assert_called_once()
+        self.assertAlmostEqual(node._publish_drive.call_args.kwargs['dt'], solve_kwargs['dt_cmd'])
+        node._publish_stop.assert_not_called()
+
+        bad_snapshot = c.CorridorPlanSnapshot(
+            states, controls, (states[:, :2].copy(), np.array([0., 0.4, 0.4, 0.4])),
+            time.monotonic(), 2_000_000_000, 2, np.array([1, 0, 0, 0]), 5.0)
+        node._async_planner.latest_plan.return_value = bad_snapshot
+        node._async_mpc_tick(types.SimpleNamespace(nanoseconds=2_000_000_000))
+        node._publish_stop.assert_called_once()
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -65,7 +65,8 @@ class MetricsTest(unittest.TestCase):
             node._track_and_publish = Mock(return_value=result)
             node._publish_metrics = Mock()
             node._log_control_stats = Mock()
-            with patch.object(controller, 'control_step', return_value=result):
+            with patch.object(controller, 'control_step', return_value=result), \
+                    patch.object(controller, 'build_reference', return_value=Mock()):
                 node.control_callback()
             node._publish_metrics.assert_called_once()
             self.assertIs(node._publish_metrics.call_args.args[-1], selection)
