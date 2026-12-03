@@ -27,6 +27,7 @@ from quintic_spline import (
     sample_quintic_reference_host,
 )
 import occupancy_grid as og
+from scan_cache import ScanCache
 from corridor import plan_corridor
 import dynamic_bicycle as db
 
