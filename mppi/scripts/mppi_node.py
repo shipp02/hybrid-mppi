@@ -269,7 +269,7 @@ def cost_components(X, U, ref, cfg, grid):
 
 def total_cost(parts):
     return (parts['tracking'] + parts['control'] + parts['control_change'] + parts['obstacle']
-            + parts['clearance'])
+            + parts['clearance'] + parts['envelope'])
 
 
 class TopPaths(NamedTuple):
@@ -468,8 +468,11 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     # 5. Update: U_new[t] = sum_k w[k, t] * u_k[t]
     U_new = jnp.sum(weights[:, :, jnp.newaxis] * U_samples, axis=0)
     if cfg.DYNAMICS == 'dynamic':
-        U_new, fallback_used = select_feasible_controls(
-            U_new, U_samples, X_samples, C, x0, cfg)
+        if cfg.DYNAMIC_FEASIBILITY_CHECK:
+            U_new, fallback_used = select_feasible_controls(
+                U_new, U_samples, X_samples, C, x0, cfg)
+        else:
+            fallback_used = jnp.bool_(False)
     else:
         U_new, weights, fallback_used = pass_on_one_side(
             U_new, weights, U_samples, X_samples, S, C, parts['obstacle'], ref, x0, cfg,
@@ -656,7 +659,10 @@ def select_control_outputs(solution, observation, reference, grid, cfg, export_p
     if export_path or cfg.DYNAMICS == 'dynamic':
         nominal = simulate(observation.x0, solution.state.U, cfg, observation.steering_prefix)
         if cfg.DYNAMICS == 'dynamic':
-            feasible = db.trajectory_is_feasible(nominal, solution.state.U, cfg)
+            if cfg.DYNAMIC_FEASIBILITY_CHECK:
+                feasible = db.trajectory_is_feasible(nominal, solution.state.U, cfg)
+            else:
+                feasible = jnp.all(jnp.isfinite(nominal)) & jnp.all(jnp.isfinite(solution.state.U))
         if export_path:
             path_xy = nominal[:, :2]
     return ControlResult(

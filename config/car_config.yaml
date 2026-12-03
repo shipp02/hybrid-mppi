@@ -235,9 +235,10 @@ mppi_node:
     blend_low_speed: 0.5         # [m/s] below this, kinematic behavior
     blend_high_speed: 1.5        # [m/s] above this, full tire model
     lateral_response_time: 0.1   # [s] low-speed lateral/yaw relaxation
-    max_sideslip: 0.6            # [rad] slip angle allowed before a plan is rejected
-    max_yaw_rate: 5.0            # [rad/s] yaw rate allowed before a plan is rejected
-    envelope_weight: 100.0       # slip/yaw-rate envelope penalty (currently logged only)
+    max_sideslip: 0.6            # [rad] slip angle threshold for envelope cost / rejection
+    max_yaw_rate: 5.0            # [rad/s] yaw rate threshold for envelope cost / rejection
+    envelope_weight: 100.0       # soft slip/yaw-rate/speed envelope penalty in total cost
+    dynamic_feasibility_check: true  # false = soft envelope cost only (no hard stop/rejection)
 
     # ------------------------------------------------------------ acados tracker
     # none = MPPI drives directly. acados = MPPI plans, an MPC tracks the plan

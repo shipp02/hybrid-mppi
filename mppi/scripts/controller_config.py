@@ -97,6 +97,7 @@ class MPPIConfig:
     MAX_SIDESLIP: float = 0.6  # bounded slip allowed, not a slip reward [rad]
     MAX_YAW_RATE: float = 5.0  # rad/s
     ENVELOPE_WEIGHT: float = 100.0
+    DYNAMIC_FEASIBILITY_CHECK: bool = True  # enforce hard slip/yaw-rate/slew rejection
 
     @property
     def steering_delay_steps(self):
@@ -150,16 +151,20 @@ class MPPIConfig:
                 raise ValueError('steering delay must be shorter than the rollout horizon')
         if self.REFERENCE not in ('quintic', 'linear'):
             raise ValueError('reference must be quintic or linear')
+        if not isinstance(self.DYNAMIC_FEASIBILITY_CHECK, bool):
+            raise ValueError('dynamic_feasibility_check must be a boolean')
         object.__setattr__(self, 'NX', 8 if self.DYNAMICS == 'dynamic' else 4)
         if self.DYNAMICS == 'kinematic':
             return
         positive = ('MASS', 'YAW_INERTIA', 'WB', 'TIRE_MU', 'FRONT_STIFFNESS',
                     'REAR_STIFFNESS', 'SPEED_RESPONSE_TIME', 'MAX_STEER_RATE',
                     'BLEND_LOW_SPEED', 'LATERAL_RESPONSE_TIME', 'MAX_SIDESLIP',
-                    'MAX_YAW_RATE', 'ENVELOPE_WEIGHT', 'DT', 'MAX_SPEED')
+                    'MAX_YAW_RATE', 'DT', 'MAX_SPEED')
         if any(not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0
                for name in positive):
             raise ValueError('dynamic model scales must be finite and positive')
+        if not math.isfinite(self.ENVELOPE_WEIGHT) or self.ENVELOPE_WEIGHT < 0:
+            raise ValueError('envelope_weight must be finite and nonnegative')
         if not 0 < self.FRONT_LENGTH < self.WB:
             raise ValueError('front_length must lie between zero and wheelbase')
         if not 0 <= self.FRONT_DRIVE_FRACTION <= 1:

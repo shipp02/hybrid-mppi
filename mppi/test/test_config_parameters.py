@@ -34,6 +34,7 @@ class ConfigParameterTest(unittest.TestCase):
         self.assertIsInstance(controller.config_value('max_speed', 2.0, 3), float)
         self.assertEqual(controller.config_value('horizon', 40, 20), 20)
         self.assertIs(controller.config_value('cov_update', True, False), False)
+        self.assertIs(controller.config_value('dynamic_feasibility_check', True, False), False)
 
     def test_invalid_values_are_rejected(self):
         with self.assertRaises(ValueError):
@@ -42,6 +43,11 @@ class ConfigParameterTest(unittest.TestCase):
             controller.config_value('cov_update', True, 'false')
         with self.assertRaises(ValueError):
             controller.MPPIConfig(H=0)
+        with self.assertRaises(ValueError):
+            controller.MPPIConfig(DYNAMICS='dynamic', DYNAMIC_FEASIBILITY_CHECK='false')
+        with self.assertRaises(ValueError):
+            controller.MPPIConfig(DYNAMICS='dynamic', ENVELOPE_WEIGHT=-1.0)
+        self.assertEqual(controller.MPPIConfig(DYNAMICS='dynamic', ENVELOPE_WEIGHT=0.0).ENVELOPE_WEIGHT, 0.0)
 
 
 if __name__ == '__main__':
