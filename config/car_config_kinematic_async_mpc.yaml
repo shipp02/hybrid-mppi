@@ -1,0 +1,132 @@
+# Real-car kinematic MPPI + async acados corridor MPC on separate threads.
+#
+# Launch with:
+#   export ACADOS_SOURCE_DIR="$HOME/acados"  # or $HOME/car_jax_setup/acados-0.6.0
+#   export LD_LIBRARY_PATH="$ACADOS_SOURCE_DIR/lib:$ACADOS_SOURCE_DIR/lib64${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+#   ros2 launch hybrid_mppi car_launch.py \
+#     config_file:=/path/to/config/car_config_kinematic_async_mpc.yaml \
+#     run_label:=kinematic_async_mpc_2p0
+#
+# Build prerequisite:
+#   colcon build --packages-select hybrid_mppi --symlink-install \
+#     --cmake-args -DMPPI_BUILD_ACADOS=ON -DACADOS_ROOT="$ACADOS_SOURCE_DIR"
+#
+# Architecture (corridor_async: true):
+# - Background thread (mppi_async_planner) runs kinematic MPPI + clearance
+#   corridor generation at JAX/GPU cadence.
+# - Main ROS node runs acados MPC on fresh /pf/pose/odom up to corridor_mpc_rate_hz
+#   (50 Hz), time-shifting the latest corridor snapshot by elapsed plan age.
+# - horizon (40), dt (0.05), and integrator (rk4) MUST match the prebuilt solver in
+#   mppi/generated/acados_tracker/acados_ocp.json.
+# - steering_delay_s MUST be 0.0 when tracker is acados; use delay_compensation
+#   instead to predict forward across compute/actuation delay.
+mppi_node:
+  ros__parameters:
+
+    # ------------------------------------------------------------ route & speed
+    track: levine_real_smooth.csv
+    # Conservative initial cap for first async MPC validation; step up via
+    # max_speed:=2.5 or 3.0 on the launch CLI once tracking/latency are clean.
+    max_speed: 2.0
+    min_speed: 0.0
+    max_speed_lead: 1.0
+
+    # ------------------------------------------------------------ localization & runtime
+    odom_topic: /pf/pose/odom
+    lidar_forward_offset: 0.0
+    grid_width: 10.0
+    grid_height: 10.0
+    grid_resolution: 0.05
+    grid_min_hit_range: 0.05
+    grid_decay: 0.70
+    grid_hit_inc: 0.60
+    grid_occ_threshold: 0.50
+    grid_max_scan_age_s: 0.20
+    use_cpu: false
+    publish_selected_paths: true   # MPPI plan from background thread
+    publish_corridor: true         # clearance balls, /mppi/corridor, 2 Hz
+    publish_occupancy_grid: true   # local obstacle grid, /mppi/occupancy_grid
+    publish_top_paths: false       # 50 best samples + costs, /mppi/top_paths
+    profile_control_stages: true   # logs Async corridor + MPC stage timings
+    path_frame: map
+
+    # Map classification markers (visualization only; no effect on collision costs)
+    map_match_allowance: 0.10
+    map_occupied_threshold: 65
+    obstacle_marker_max_scan_age: 0.5
+    cluster_base_gap: 0.08
+    cluster_spacing_scale: 2.0
+    cluster_max_link_distance: 0.30
+    cluster_max_invalid_gap: 2
+    cluster_max_angle_gap: 0.035
+    cluster_min_points: 3
+    cluster_bridge_nan: true
+    cluster_bridge_inf: false
+
+    # ------------------------------------------------------------ planning horizon
+    # Must match prebuilt mppi/generated/acados_tracker/acados_ocp.json (H=40, DT=0.05).
+    dt: 0.05
+    horizon: 40
+    num_samples: 1024
+
+    # ------------------------------------------------------------ cost weights
+    q: [1.0, 10.0, 2.0, 10.0]
+    qf: [1.0, 10.0, 2.0, 10.0]
+    tracking_decay: 0.5
+    r: [0.01, 1.0]
+    rd: [0.01, 1.0]
+
+    # ------------------------------------------------------------ obstacles
+    obstacle_inflation: 0.22
+    stop_margin: 0.3
+    clearance_weight: 10.0
+    clearance_range: 0.25
+
+    # ------------------------------------------------------------ sampling
+    lambda: 0.1
+    u_std: [1.5, 0.15]
+    cov_update: true
+    u_std_min: [0.3, 0.03]
+    cov_alpha: 0.5
+    noise_rho: 0.9
+    sampling: uniform
+    steer_bias: 0.15
+    bias_duration: 0.3
+
+    # ------------------------------------------------------------ actuator limits
+    min_steer: -0.35
+    max_steer: 0.35
+    min_accel: -3.0
+    max_accel: 3.0
+
+    # ------------------------------------------------------------ vehicle model (kinematic)
+    dynamics: kinematic
+    wb: 0.33
+    # Passed to acados as runtime parameters; matches calibrated turning circle.
+    steering_curvature_gain: 1.09245
+    steering_offset: 0.0
+    # Must be 0.0 when tracker is acados; use delay_compensation below instead.
+    steering_delay_s: 0.0
+    # Must match prebuilt acados solver (rk4).
+    integrator: rk4
+
+    # ------------------------------------------------------------ acados tracker (async thread)
+    tracker: acados
+    tracker_prebuilt_dir: ''
+    tracker_reference: corridor
+    tracker_max_steer_rate: 3.141592653589793
+    corridor_async: true
+    corridor_mpc_rate_hz: 50.0
+    corridor_max_shift_steps: 10
+    corridor_r_max: 0.5
+    corridor_sqp_iters: 3
+    corridor_speed_weight: 5.5
+    corridor_accel_rate_weight: 0.01
+    # Increase (e.g. 50.0 - 200.0) if steering oscillates under real-car servo lag.
+    corridor_steer_rate_weight: 10.0
+    corridor_terminal_xy_weight: 0.0
+    corridor_q: 0.0
+    corridor_track_controls: false
+    corridor_feedback: false
+    # Forward-predict x0 [s] before MPPI & MPC solves to absorb actuation/compute lag.
+    delay_compensation: 0.03

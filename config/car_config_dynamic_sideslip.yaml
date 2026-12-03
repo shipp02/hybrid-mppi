@@ -1,0 +1,132 @@
+# Real-car MPPI + side-slip control (experimental dynamic bicycle mode).
+#
+# Launch with:
+#   ros2 launch hybrid_mppi car_launch.py \
+#     config_file:=/path/to/config/car_config_dynamic_sideslip.yaml \
+#     run_label:=dynamic_sideslip_2p0
+#
+# Requirements and caveats (see docs/dynamic-mppi.md):
+# - MPPI does NOT estimate lateral velocity (vy) itself; odom_topic MUST publish
+#   a nonempty child_frame_id with body/COM-frame twist (+x forward, +y left,
+#   CCW +yaw_rate).
+# - Dynamic mode requires tracker:=none, steering_delay_s: 0.0,
+#   steering_curvature_gain: 1.0, and steering_offset: 0.0.
+# - Kinematic fallbacks (pass_on_one_side, brake_before_collision) and
+#   delay_compensation are bypassed in dynamic mode; collision avoidance is cost-only.
+# - Tire/inertia values below are starting estimates, NOT identified car parameters.
+mppi_node:
+  ros__parameters:
+
+    # ------------------------------------------------------------ route & speed
+    track: levine_real_smooth.csv
+    # Conservative initial cap above blend_high_speed (1.5 m/s) to enter the tire
+    # model safely; raise via CLI override (max_speed:=2.5 / 3.0) after clean laps.
+    max_speed: 2.0
+    min_speed: 0.0
+    max_speed_lead: 1.0
+
+    # ------------------------------------------------------------ localization & runtime
+    odom_topic: /pf/pose/odom
+    lidar_forward_offset: 0.0
+    grid_width: 10.0
+    grid_height: 10.0
+    grid_resolution: 0.05
+    grid_min_hit_range: 0.05
+    grid_decay: 0.70
+    grid_hit_inc: 0.60
+    grid_occ_threshold: 0.50
+    grid_max_scan_age_s: 0.20
+    use_cpu: false
+    publish_selected_paths: true   # chosen plan, /mppi/selected_paths
+    publish_corridor: false        # unused when tracker is none
+    publish_occupancy_grid: true   # local obstacle grid, /mppi/occupancy_grid
+    publish_top_paths: false       # 50 best samples + costs, /mppi/top_paths
+    profile_control_stages: true   # per-stage timing each second
+    path_frame: map
+
+    # Map classification markers (visualization only; no effect on collision costs)
+    map_match_allowance: 0.10
+    map_occupied_threshold: 65
+    obstacle_marker_max_scan_age: 0.5
+    cluster_base_gap: 0.08
+    cluster_spacing_scale: 2.0
+    cluster_max_link_distance: 0.30
+    cluster_max_invalid_gap: 2
+    cluster_max_angle_gap: 0.035
+    cluster_min_points: 3
+    cluster_bridge_nan: true
+    cluster_bridge_inf: false
+
+    # ------------------------------------------------------------ planning horizon
+    dt: 0.05
+    horizon: 40
+    num_samples: 1024
+
+    # ------------------------------------------------------------ cost weights
+    # In dynamic mode, tracking compares velocity course (yaw + atan2(vy, vx))
+    # to the reference tangent, allowing bounded slip without fighting body yaw.
+    q: [1.0, 10.0, 2.0, 10.0]
+    qf: [1.0, 10.0, 2.0, 10.0]
+    tracking_decay: 0.5
+    r: [0.01, 1.0]
+    rd: [0.01, 1.0]
+
+    # ------------------------------------------------------------ obstacles
+    obstacle_inflation: 0.22
+    stop_margin: 0.3
+    clearance_weight: 10.0
+    clearance_range: 0.25
+
+    # ------------------------------------------------------------ sampling
+    lambda: 0.1
+    u_std: [1.5, 0.15]
+    cov_update: true
+    u_std_min: [0.3, 0.03]
+    cov_alpha: 0.5
+    noise_rho: 0.9
+    sampling: uniform
+    steer_bias: 0.15
+    bias_duration: 0.3
+
+    # ------------------------------------------------------------ actuator limits
+    min_steer: -0.35
+    max_steer: 0.35
+    min_accel: -3.0
+    max_accel: 3.0
+
+    # ------------------------------------------------------------ vehicle model (base)
+    wb: 0.33
+    # Required by MPPIConfig validation when dynamics is dynamic:
+    steering_curvature_gain: 1.0
+    steering_offset: 0.0
+    steering_delay_s: 0.0
+    integrator: rk4
+
+    # ------------------------------------------------------------ dynamic model (side slip)
+    dynamics: dynamic
+    mass: 3.5                    # [kg]
+    yaw_inertia: 0.05            # [kg m^2]
+    front_length: 0.16           # COM to front axle [m]; rear = wb - front_length
+    tire_mu: 0.8                 # friction coefficient; lower = earlier saturation
+    front_stiffness: 20.0        # front axle cornering stiffness [N/rad]
+    rear_stiffness: 20.0         # rear axle cornering stiffness [N/rad]
+    front_drive_fraction: 0.5    # longitudinal force split (0.5 = AWD)
+    speed_response_time: 0.25    # [s] closed-loop motor speed-setpoint lag
+    max_steer_rate: 3.14         # [rad/s] steering slew limit for feasibility checks
+    dynamic_substeps: 10         # RK4 substeps per dt
+    blend_low_speed: 0.5         # [m/s] purely kinematic relaxation below this speed
+    blend_high_speed: 1.5        # [m/s] full tire model above this speed
+    lateral_response_time: 0.1   # [s] low-speed lateral/yaw relaxation
+    # Soft slip-angle threshold [rad] (~11.5 deg); code default is 0.6 rad.
+    # Excess slip, yaw rate, overspeed, or reverse is penalized in total_cost
+    # by envelope_weight so MPPI slows down instead of hard-stopping.
+    max_sideslip: 0.20
+    max_yaw_rate: 5.0            # [rad/s] soft yaw-rate envelope threshold
+    envelope_weight: 100.0       # soft slip/yaw-rate/speed envelope penalty in total_cost
+    # Disable hard trajectory feasibility rejection/stop; rely on soft envelope cost
+    # and finite-value checks only.
+    dynamic_feasibility_check: false
+
+    # ------------------------------------------------------------ acados tracker
+    # Dynamic MPPI requires tracker: none (acados assumes zero sideslip).
+    tracker: none
