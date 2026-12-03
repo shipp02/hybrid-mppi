@@ -31,6 +31,10 @@ class MPPIConfig:
 
     # Vehicle
     WB: float = 0.333  # wheelbase [m]
+    # Understeer [m per (m/s)^2]: the yaw rate is v tan(delta) / (WB + UNDERSTEER v^2).
+    # 0 = kinematic bicycle. Measured from driving: the slope of
+    # v tan(steering) / yaw rate over v^2, at steady steering.
+    UNDERSTEER: float = 0.0
     # The measured pose is this far ahead of the rear axle [m] (the car's localization
     # reports the LiDAR). The model moves the rear axle; obstacles are checked at the pose.
     REAR_AXLE_TO_POSE: float = 0.0
@@ -92,5 +96,11 @@ class MPPIConfig:
             raise ValueError('progress_weight must be finite and nonnegative')
         if not self.MAX_LAT_ACCEL > 0 or not 0 < self.GRIP_MARGIN <= 1:
             raise ValueError('need max_lat_accel > 0 and 0 < grip_margin <= 1')
+        if not math.isfinite(self.UNDERSTEER) or self.UNDERSTEER < 0:
+            raise ValueError('understeer must be finite and nonnegative')
+        if math.isfinite(self.MAX_LAT_ACCEL) and (
+                self.UNDERSTEER * self.GRIP_MARGIN * self.MAX_LAT_ACCEL
+                >= math.tan(min(self.MAX_STEER, -self.MIN_STEER))):
+            raise ValueError('understeer x grip leaves no steering: full lock would not reach grip_margin x max_lat_accel')
         if self.steering_delay_steps >= self.H:
             raise ValueError('steering delay must be shorter than the rollout horizon')

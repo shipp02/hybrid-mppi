@@ -45,18 +45,29 @@ def measured_state(msg, cfg):
                     dtype=np.float64)
 
 
-def dynamics(x, u, cfg):
-    """Kinematic bicycle with a grip limit: state [x, y, yaw, v], input [a, delta].
+def turning_length(v, cfg):
+    """What the wheelbase is to the kinematic bicycle, at speed v: the car turns with
+    yaw rate v tan(delta) / turning_length. It grows with speed (UNDERSTEER): the tyres
+    slip sideways under load, the front ones more, so the same steering turns less."""
+    return cfg.WB + cfg.UNDERSTEER * v ** 2
 
-    The car turns as steered up to MAX_LAT_ACCEL of lateral acceleration (car_lab grip
-    test, 2026-11-30: no understeer below 3 m/s^2, the front slides from 3.7). Beyond it
-    the yaw rate stays at MAX_LAT_ACCEL / v: the car runs wide. cost_components lowers
-    the speed target of steps that steer that hard, so slowing down is what pays.
+
+def dynamics(x, u, cfg):
+    """Bicycle with understeer and a grip limit: state [x, y, yaw, v], input [a, delta].
+
+    Below the grip limit the yaw rate is v tan(delta) / turning_length(v). On the race
+    floor the car turned 0.9 of the kinematic rate at 2 m/s, 0.72 at 3.2 and 0.56 at
+    4.2 m/s, whatever the steering asked for (houston2, 2026-12-02). Planned with the
+    kinematic rate, every pass of the bend after the main straight ran 1.0-1.5 m wide:
+    the plan steered for 3.6 m/s^2 and the car turned with 2.65.
+    Beyond MAX_LAT_ACCEL of lateral acceleration the front slides and the yaw rate stays
+    at MAX_LAT_ACCEL / v: the car runs wide. cost_components lowers the speed target of
+    steps that steer that hard, so slowing down is what pays.
     """
     _, _, yaw, v = x
     a, delta = u
     grip = cfg.MAX_LAT_ACCEL / jnp.maximum(jnp.abs(v), 0.1)
-    yaw_rate = jnp.clip(v * jnp.tan(delta) / cfg.WB, -grip, grip)
+    yaw_rate = jnp.clip(v * jnp.tan(delta) / turning_length(v, cfg), -grip, grip)
     return jnp.array([v * jnp.cos(yaw), v * jnp.sin(yaw), yaw_rate, a])
 
 
@@ -145,6 +156,14 @@ def speed_error_squared(speed, wanted, grip_speed):
     return (wanted - jnp.minimum(speed, limit)) ** 2 + jnp.maximum(speed - limit, 0.0) ** 2
 
 
+def steering_grip_speed(delta, cfg):
+    """The speed at which steering delta uses GRIP_MARGIN of the grip:
+    v^2 tan(delta) / turning_length(v) = GRIP_MARGIN x MAX_LAT_ACCEL, solved for v."""
+    a_lat = cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL
+    lost_to_understeer = cfg.UNDERSTEER * a_lat if cfg.UNDERSTEER else 0.0   # no 0 x inf without a grip limit
+    return jnp.sqrt(a_lat * cfg.WB / jnp.maximum(jnp.abs(jnp.tan(delta)) - lost_to_understeer, 1e-3))
+
+
 def cost_components(X, U, ref, cfg, grid, route=None):
     """Per-step cost terms of one rollout X (H+1, NX) against the reference.
 
@@ -152,9 +171,7 @@ def cost_components(X, U, ref, cfg, grid, route=None):
     the time-indexed reference, and the speed target is as fast as the grip allows.
     """
     q_lateral, q_yaw, q_speed = cfg.Q
-    # The speed at which this rollout's own steering uses GRIP_MARGIN of the grip.
-    grip_speed = jnp.sqrt(cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL * cfg.WB
-                          / jnp.maximum(jnp.abs(jnp.tan(U[:, 1])), 1e-3))
+    grip_speed = steering_grip_speed(U[:, 1], cfg)
     if route is None:
         error = X[1:] - ref[1:]
         yaw_ref = ref[1:, 2]
@@ -461,8 +478,9 @@ def feasible_speeds(xy, speeds, cfg):
     step = np.maximum(np.hypot(*(np.roll(pts, -1, 0) - pts).T), 1e-6)    # point i -> i + 1
     a_lat = cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL
     if np.isfinite(a_lat):
-        # no bend counts as tighter than the car can steer
-        tightest = np.tan(min(cfg.MAX_STEER, -cfg.MIN_STEER)) / cfg.WB
+        # no bend counts as tighter than the car can steer at the grip-limit speed
+        # (curvature x turning_length = tan(steering), with v^2 x curvature = a_lat)
+        tightest = (np.tan(min(cfg.MAX_STEER, -cfg.MIN_STEER)) - cfg.UNDERSTEER * a_lat) / cfg.WB
         kappa = np.minimum(route_curvature(pts), tightest)
         v = np.minimum(v, np.sqrt(a_lat / np.maximum(kappa, 1e-6)))
         used = lambda i: min(v[i] ** 2 * kappa[i] / a_lat, 1.0)
@@ -736,6 +754,8 @@ class MPPI(Node):
         self.declare_parameter('track', 'levine')
         self.declare_parameter('odom_topic', '')
         self.declare_parameter('speed_scale', 1.0)
+        self.declare_parameter('raceline_v_min', 1.5)
+        self.declare_parameter('raceline_v_max', 7.6)
         track = self.get_parameter('track').value
         self.config = self._declare_controller_config()
         delay_steps = self.config.steering_delay_steps
@@ -807,11 +827,24 @@ class MPPI(Node):
             'waypoints',
             track if track.endswith('.csv') else track + '.csv'
         )
+        with open(waypoint_path, encoding='utf-8') as waypoint_file:
+            header = waypoint_file.readline().strip().replace(' ', '').lower()
+        if header != 'x,y,yaw,speed_ratio':
+            raise ValueError('Waypoint CSV header must be x,y,yaw,speed_ratio; convert legacy m/s CSVs first')
         self.waypoints = np.loadtxt(
             waypoint_path, delimiter=',', skiprows=1
         )
-        if self.waypoints.shape[1] not in (3, 4):
-            raise ValueError('Waypoint CSV must contain x,y,vel or x,y,theta,vel')
+        self.waypoints = np.atleast_2d(self.waypoints)
+        if self.waypoints.shape[1] != 4 or len(self.waypoints) < 2:
+            raise ValueError('Waypoint CSV must contain at least two x,y,yaw,speed_ratio rows')
+        ratios = self.waypoints[:, 3]
+        if not np.isfinite(self.waypoints).all() or np.any((ratios < 0) | (ratios > 1)):
+            raise ValueError('Waypoint values must be finite and speed ratios must be in [0, 1]; convert legacy m/s CSVs first')
+        v_min = float(self.get_parameter('raceline_v_min').value)
+        v_max = float(self.get_parameter('raceline_v_max').value)
+        if not np.isfinite(v_min) or not np.isfinite(v_max) or not 0 <= v_min < v_max:
+            raise ValueError('raceline_v_min and raceline_v_max must be finite, with 0 <= min < max')
+        self.waypoints[:, 3] = v_min + ratios * (v_max - v_min)
         yaw = calc_waypoint_yaw(self.waypoints[:, 0], self.waypoints[:, 1])
         self.waypoints = np.column_stack((
             self.waypoints[:, :2], yaw, self.waypoints[:, -1],

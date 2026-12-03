@@ -8,9 +8,11 @@ mppi_node:
   ros__parameters:
 
     # ------------------------------------------------------------ route & speed
-    track: houston2.csv   # mppi/waypoints/, columns x,y,v or x,y,yaw,v (map frame)
-    speed_scale: 1.0           # factor on the waypoint speeds; corner grip use grows with its square
-    max_speed: 2.0             # cap on the scaled waypoint speeds and the published speed [m/s]
+    track: houston2_raceline.csv         # mppi/waypoints/, columns x,y,yaw,speed_ratio (map frame)
+    raceline_v_min: 1.5         # m/s at speed_ratio 0; match Raceline Studio's v_min
+    raceline_v_max: 6.0         # m/s at speed_ratio 1; match Raceline Studio's v_max
+    speed_scale: 1.2           # factor on the waypoint speeds; corner grip use grows with its square
+    max_speed: 7.0             # cap on the scaled waypoint speeds and the published speed [m/s]
     min_speed: 0.0
     max_speed_lead: 1.0        # speed setpoint may run this far ahead of the measured speed [m/s]
 
@@ -48,7 +50,7 @@ mppi_node:
     q: [20.0, 20.0, 20.0]
 
     # ------------------------------------------------------------ obstacles (LiDAR grid)
-    obstacle_inflation: 0.22   # body half width 0.132 + 0.088 gap [m]
+    obstacle_inflation: 0.30   # body half width 0.132 + 0.17 gap [m]; wide because another car is seen only in part
     clearance_range: 0.25      # soft push starts this far beyond the inflated edge [m]
     clearance_weight: 10.0
     stop_margin: 0.3           # brake to stop this far before an obstacle on the plan [m]
@@ -62,14 +64,16 @@ mppi_node:
     # to 3 m/s^2, the front slides from 3.7. Rollouts run wide beyond it, and a rollout that
     # steers hard is asked to drive no faster than grip_margin of the grip allows, so a turn
     # too tight for the speed is taken slower. No effect below about 1.6 m/s.
-    # Race venue floor (houston maps), car_lab grip 2026-11-30, 8 runs: levels off at
-    # 3.9-4.2 m/s^2. The testmap floor gave 3.7.
     max_lat_accel: 4.0
-    grip_margin: 0.8
+    # Understeer: yaw rate = v tan(steering) / (wb + understeer v^2). From two houston2 runs,
+    # 2026-12-02, steady steering: with 0.012 the model is within 3 % from 1.5 to 3.5 m/s
+    # (the kinematic model turned 1.1x too much at 2 m/s, 1.4x at 3.2, 1.8x at 4.2 m/s).
+    understeer: 0.012
+    grip_margin: 0.85
     min_steer: -0.36           # real angles the servo reaches: right -0.364, left +0.381
     max_steer: 0.38            # (min turning radius: right 0.89 m, left 0.83 m)
-    min_accel: -2.5            # ~80 % of the measured 3.2-3.3 m/s^2
-    max_accel: 2.5
+    min_accel: -3.2            # measured 3.2-3.3 m/s^2
+    max_accel: 3.2
     # Pose stamp -> wheels turning, measured 2026-11-30: pose age 0.02 + compute 0.012 + servo
     # 0.10 = 0.13 s, rounded to rollout steps of dt. (0.2 until then: 0.07 s too long.)
     # Rollouts apply the commands already sent during this time before the new plan.
