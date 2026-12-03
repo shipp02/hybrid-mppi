@@ -25,30 +25,29 @@ def to_car_frame(xy, pose):
     return jnp.stack((c * d[..., 0] + s * d[..., 1], -s * d[..., 0] + c * d[..., 1]), axis=-1)
 
 
-def corridor_centers_are_usable(local, grid):
+def corridor_centers_are_usable(centers, grid):
     """Require in-grid free centers instead of trusting clipped edge queries."""
-    row = (local[:, 0] + grid.spec.middle[1]) / grid.spec.resolution
-    col = (local[:, 1] + grid.spec.middle[0]) / grid.spec.resolution
-    rows, cols = grid.spec.shape
-    in_grid = (row >= 0) & (row < rows) & (col >= 0) & (col < cols)
-    return in_grid & grid.is_free(local)
+    return grid.contains(centers) & grid.is_free(centers)
 
 
 @partial(jax.jit, static_argnames=('cfg',))
 def plan_corridor(nominal, scan_pose, grid, cfg):
     """Ball centers ((H+1, 2), world) and radii ((H+1,)) along the MPPI plan.
 
-    scan_pose is the measured pose the grid was built at. Blocked, zero-clearance,
-    and out-of-grid centers get radius zero: an invalid-corridor sentinel rejected
-    by the host tracker before solving. Unknown cells follow the grid's occupancy
-    policy; a clearance ball is not a certificate of observed free space.
+    scan_pose is retained in the signature for caller compatibility; grid
+    queries use world XY coordinates directly on the world-aligned rolling
+    grid. Blocked, zero-clearance, and out-of-grid centers get radius zero: an
+    invalid-corridor sentinel rejected by the host tracker before solving.
+    Unknown cells follow the grid's occupancy policy; a clearance ball is not a
+    certificate of observed free space.
     """
-    local = to_car_frame(nominal[:, :2], scan_pose)
-    clearance = grid.clearance(local)
+    del scan_pose
+    centers = nominal[:, :2]
+    clearance = grid.clearance(centers)
     room = clearance - grid.spec.inflation_radius
-    valid = corridor_centers_are_usable(local, grid) & (room > 0.0)
+    valid = corridor_centers_are_usable(centers, grid) & (room > 0.0)
     radii = jnp.where(valid, jnp.minimum(room, cfg.CORRIDOR_R_MAX), 0.0)
-    return nominal[:, :2], radii
+    return centers, radii
 
 
 @jax.jit

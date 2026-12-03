@@ -14,16 +14,16 @@ from acados_tracker import AcadosTracker, INACTIVE_RADIUS, align_corridor_horizo
 BEAMS, ANGLE = 819, 2.356
 
 
-def hallway_grid(half_width=1.0, cfg=c.MPPIConfig()):
-    """LiDAR grid of a straight hallway, walls at +-half_width."""
+def hallway_grid(half_width=1.0, cfg=c.MPPIConfig(), pose=(0., 0., 0.)):
+    """LiDAR grid of a straight hallway, walls at +-half_width around pose."""
     angles = np.linspace(-ANGLE, ANGLE, BEAMS)
     sin = np.abs(np.sin(angles))
     ranges = np.minimum(np.where(sin > 1e-6, half_width / np.maximum(sin, 1e-6), 25.), 25.)
     grid = c.og.OccupancyGrid.create(
-        lidar_pose=(0.275, 0., 0.), width=3., height=7., middle=(1.5, 1.), resolution=.05,
+        lidar_pose=(0.275, 0., 0.), width=11., height=3., resolution=.05,
         inflation_radius=.15, distance_cap=cfg.CORRIDOR_R_MAX + .15,
         num_beams=BEAMS, angle_min=-ANGLE, angle_max=ANGLE)
-    return grid.from_scan(jnp.asarray(ranges, jnp.float32), 25.)
+    return grid.from_scan(jnp.asarray(ranges, jnp.float32), 25., pose=pose)
 
 
 def straight_plan(lateral=0.0, length=5.0, points=41):
@@ -57,9 +57,29 @@ class CorridorTest(unittest.TestCase):
 
     def test_occupied_centers_are_not_given_large_balls(self):
         from dataclasses import replace
-        grid = replace(self.grid, log_odds=jnp.ones_like(self.grid.log_odds))
+        occ = jnp.ones_like(self.grid.occ)
+        dist = c.og.capped_distance(occ >= self.grid.spec.occ_threshold, self.grid.spec)
+        grid = replace(self.grid, occ=occ, free_distance=dist)
         _, radii = cr.plan_corridor(straight_plan(), self.x0, grid, self.cfg)
         np.testing.assert_array_equal(np.asarray(radii), 0.0)
+
+    def test_nonzero_pose_uses_world_aligned_grid(self):
+        angles = np.linspace(-ANGLE, ANGLE, BEAMS)
+        sin = np.abs(np.sin(angles))
+        ranges = np.minimum(np.where(sin > 1e-6, 1.0 / np.maximum(sin, 1e-6), 25.), 25.)
+        pose = jnp.array([10.0, -5.0, np.pi / 2], dtype=jnp.float32)
+        grid = c.og.OccupancyGrid.create(
+            lidar_pose=(0.275, 0., 0.), width=11., height=11., resolution=.05,
+            inflation_radius=.15, distance_cap=self.cfg.CORRIDOR_R_MAX + .15,
+            num_beams=BEAMS, angle_min=-ANGLE, angle_max=ANGLE,
+        ).from_scan(jnp.asarray(ranges, jnp.float32), 25., pose=pose)
+        s = np.linspace(0., 3.0, 21, dtype=np.float32)
+        plan = jnp.asarray(np.column_stack((
+            np.full_like(s, 10.6), -5.0 + s, np.full_like(s, np.pi / 2), np.full_like(s, 2.0),
+        )))
+        centers, radii = cr.plan_corridor(plan, pose, grid, self.cfg)
+        np.testing.assert_allclose(centers, plan[:, :2])
+        np.testing.assert_allclose(np.asarray(radii)[8:], 0.25, atol=0.05)
 
     def test_out_of_grid_centers_are_invalid(self):
         plan = straight_plan(length=20.)

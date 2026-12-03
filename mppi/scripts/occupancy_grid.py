@@ -231,3 +231,8 @@ class OccupancyGrid:
     def is_free(self, pos: jax.Array) -> jax.Array:
         """True if world XY coordinates lie outside the inflated obstacle zone."""
         return self.clearance(pos) >= self.spec.inflation_radius
+
+    def contains(self, pos: jax.Array) -> jax.Array:
+        """True if world XY coordinates lie inside the active rolling grid."""
+        _, _, inside = self._lookup_indices(pos)
+        return inside
