@@ -74,13 +74,17 @@ Only this controller may own the command stream while this history is in use.
 - Tracking compares velocity **course** with path tangent. Body heading can differ
   from travel direction; slip inside the configured envelope is not penalized
   toward zero or rewarded for its own sake.
-- Samples and the weighted command sequence are projected onto command bounds and
-  steering slew limits. The warm-start nominal is retained as one sample.
-- The weighted nominal is simulated and checked again. If infeasible, MPPI selects
-  the lowest-total-cost feasible sample; if none exists, it checks a braking,
-  steering-centering candidate. If that also fails, publication requests stop.
-- Feasibility checks cover finite values, forward motion, speed/sideslip/yaw-rate
-  envelopes and command bounds/slew only. Collision costs retain the existing
+- Slip, yaw rate, speed, and reverse excursions outside the configured envelope
+  are penalized quadratically in `total_cost` via `envelope_weight` so MPPI can
+  slow down rather than exceeding `max_sideslip`.
+- When `dynamic_feasibility_check` is `true` (default), the weighted nominal is
+  simulated and checked against finite values, forward motion, speed/sideslip/yaw-rate
+  envelopes, and command bounds/slew. If infeasible, MPPI selects the
+  lowest-total-cost feasible sample, else a braking candidate, else stops.
+- Setting `dynamic_feasibility_check: false` disables hard envelope/slew rejection
+  and fallback stopping, keeping only finite-value checks and the soft
+  `envelope_weight` cost.
+- Collision costs retain the existing
   `grid.is_free()` point queries and inflation behavior. No extra footprint,
   grid-boundary or hard collision-feasibility checks are added.
 - The stop path sends zero speed and steering; it is not a validated recovery
@@ -103,7 +107,7 @@ Dynamic parameters are ROS parameters using lowercase names from
 | Grip and tires | `tire_mu`, `front_stiffness`, `rear_stiffness`, `front_drive_fraction` |
 | Actuation | `speed_response_time`, `max_steer_rate` |
 | Low-speed numerics | `blend_low_speed`, `blend_high_speed`, `lateral_response_time`, `dynamic_substeps` |
-| Operating envelope | `max_speed`, `max_sideslip`, `max_yaw_rate`, `envelope_weight` |
+| Operating envelope | `max_speed`, `max_sideslip`, `max_yaw_rate`, `envelope_weight`, `dynamic_feasibility_check` |
 
 Cornering stiffness is axle force per slip angle (N/rad), not a simulator's
 normalized tire coefficient. Do not copy coefficients without checking units.
