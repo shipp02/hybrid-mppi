@@ -1406,6 +1406,12 @@ class MPPI(Node):
 
     def scan_callback(self, msg):
         self._check_sensor_clock(self.get_clock().now())
+        if self._latest_odom is None and self._latest_odom_stamp is None:
+            self.get_logger().info(
+                'Waiting for first odometry before caching LiDAR scans',
+                throttle_duration_sec=5.0,
+            )
+            return
         try:
             accepted = self._scan_cache.accept(
                 msg, self._latest_odom, self._latest_odom_stamp,

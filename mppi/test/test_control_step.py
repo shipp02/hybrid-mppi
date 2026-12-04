@@ -220,5 +220,26 @@ class DynamicFeasibilityAndEnvelopeCostTest(unittest.TestCase):
         self.assertFalse(bool(bad_out.feasible))
 
 
+class ScanCallbackStartupTest(unittest.TestCase):
+    def test_scan_callback_waits_for_first_odometry_without_error(self):
+        node = object.__new__(controller.MPPI)
+        logger = Mock()
+        node.get_logger = Mock(return_value=logger)
+        node.get_clock = Mock(return_value=types.SimpleNamespace(
+            now=lambda: types.SimpleNamespace(nanoseconds=1_000_000_000)))
+        node._max_scan_age_s = 0.2
+        node._latest_odom = None
+        node._latest_odom_stamp = None
+        node._last_sensor_clock_ns = None
+        node._scan_cache = Mock()
+        node._publish_stop = Mock()
+
+        node.scan_callback(object())
+
+        node._scan_cache.accept.assert_not_called()
+        logger.error.assert_not_called()
+        logger.info.assert_called_once()
+
+
 if __name__ == '__main__':
     unittest.main()
