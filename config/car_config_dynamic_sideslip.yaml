@@ -7,8 +7,8 @@
 #
 # Requirements and caveats (see docs/dynamic-mppi.md):
 # - MPPI does NOT estimate lateral velocity (vy) itself; odom_topic MUST publish
-#   a nonempty child_frame_id with body/COM-frame twist (+x forward, +y left,
-#   CCW +yaw_rate).
+#   a nonempty child_frame_id with CoM-frame pose and body/COM twist (+x forward,
+#   +y left, CCW +yaw_rate), e.g. /fusion/pose/odom from fusion_localizer.
 # - Dynamic mode requires tracker:=none, steering_delay_s: 0.0,
 #   steering_curvature_gain: 1.0, and steering_offset: 0.0.
 # - Kinematic fallbacks (pass_on_one_side, brake_before_collision) and
@@ -26,8 +26,10 @@ mppi_node:
     max_speed_lead: 1.0
 
     # ------------------------------------------------------------ localization & runtime
-    odom_topic: /pf/pose/odom
-    lidar_forward_offset: 0.0
+    odom_topic: /fusion/pose/odom
+    # fusion_localizer publishes CoM pose (0.17 m ahead of rear axle); LiDAR sits
+    # 0.27 m ahead of rear axle -> 0.10 m ahead of CoM.
+    lidar_forward_offset: 0.10
     grid_width: 10.0
     grid_height: 10.0
     grid_resolution: 0.05

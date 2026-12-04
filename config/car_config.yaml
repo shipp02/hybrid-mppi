@@ -31,11 +31,13 @@ mppi_node:
     # Map-frame pose (particle filter). Not /odom, which is wheel odometry only.
     # Positive commands below motor breakaway speed are raised; zero still stops.
     min_forward_speed: 0.25
-    # map-frame localization (particle filter); not /odom, which is wheel odometry
-    odom_topic: /pf/pose/odom
-    # Where the LiDAR sits ahead of the odom pose [m]. The particle filter pose IS
-    # the laser frame, so 0. (A wrong offset shifts every obstacle by that much.)
-    lidar_forward_offset: 0.0
+    # map-frame localization (fusion_localizer CoM pose); not /odom (wheel odometry)
+    # and not /fusion/pose (visualization PoseStamped).
+    odom_topic: /fusion/pose/odom
+    # Where the LiDAR sits ahead of the odom pose [m]. fusion_localizer publishes
+    # CoM (0.17 m ahead of rear axle) and the LiDAR is 0.27 m ahead -> 0.10 m.
+    # (A wrong offset shifts every obstacle by that much.)
+    lidar_forward_offset: 0.10
     # World-aligned rolling leaky-integrator occupancy grid.
     grid_width: 10.0
     grid_height: 10.0

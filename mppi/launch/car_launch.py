@@ -41,7 +41,9 @@ METRICS = ('route_speed', 'commanded_speed', 'measured_speed',
            'fallback_used')
 RECORDED_TOPICS = [
     '/tf', '/tf_static', '/map', '/scan',
-    '/odom', '/pf/pose/odom', '/pf/viz/inferred_pose', '/pf/viz/particles',
+    '/odom', '/sensors/imu/raw',
+    '/fusion/pose/odom', '/fusion/pose', '/fusion/scan_points',
+    '/pf/pose/odom', '/pf/viz/inferred_pose', '/pf/viz/particles',
     '/drive', '/teleop', '/ackermann_cmd', '/joy', '/sensors/core',
     '/mppi/waypoints', '/mppi/selected_paths', '/mppi/top_paths', '/mppi/best_path_costs',
     '/mppi/occupancy_grid', '/mppi/map_obstacles', '/mppi/corridor',
