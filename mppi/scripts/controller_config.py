@@ -58,6 +58,14 @@ class MPPIConfig:
     # steering costs more at speed, so the slow samples won the average.
     PROGRESS_WEIGHT: float = 0.0
     STEERING_DELAY_S: float = 0.0  # from pose stamp to the wheels turning [s]
+    STEERING_OBSERVER_ENABLED: bool = False
+    STEERING_ACTUATOR_DELAY_S: float = 0.11  # wheel/servo lag only, excludes odom age
+    STEERING_OBSERVER_WINDOW_S: float = 0.12
+    STEERING_OBSERVER_R: float = 3e-4  # measurement variance [rad^2]
+    STEERING_OBSERVER_Q0: float = 1e-7  # process variance per accepted observation
+    STEERING_OBSERVER_QA: float = 1e-8
+    STEERING_BIAS_LIMIT: float = 0.06  # [rad]
+    STEERING_ACCEL_BIAS_LIMIT: float = 0.02  # [rad/(m/s^2)]
     MIN_STEER: float = -0.35  # [rad]
     MAX_STEER: float = 0.35  # [rad]
     MIN_ACCEL: float = -2.5  # [m/s^2]
@@ -90,6 +98,15 @@ class MPPIConfig:
             raise ValueError('stop_margin must be finite and nonnegative')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
+        for name in ('STEERING_ACTUATOR_DELAY_S', 'STEERING_OBSERVER_Q0', 'STEERING_OBSERVER_QA'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value < 0:
+                raise ValueError(f'{name.lower()} must be finite and nonnegative')
+        for name in ('STEERING_OBSERVER_WINDOW_S', 'STEERING_OBSERVER_R',
+                     'STEERING_BIAS_LIMIT', 'STEERING_ACCEL_BIAS_LIMIT'):
+            value = getattr(self, name)
+            if not math.isfinite(value) or value <= 0:
+                raise ValueError(f'{name.lower()} must be finite and positive')
         if not math.isfinite(self.REAR_AXLE_TO_POSE) or self.REAR_AXLE_TO_POSE < 0:
             raise ValueError('rear_axle_to_pose must be finite and nonnegative')
         if not math.isfinite(self.PROGRESS_WEIGHT) or self.PROGRESS_WEIGHT < 0:

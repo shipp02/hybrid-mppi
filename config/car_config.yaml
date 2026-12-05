@@ -82,5 +82,15 @@ mppi_node:
     # 0.10 = 0.13 s, rounded to rollout steps of dt. (0.2 until then: 0.07 s too long.)
     # Rollouts apply the commands already sent during this time before the new plan.
     steering_delay_s: 0.15
+    # Host KF: effective steering = command + b0 + ba * max(acceleration, 0).
+    steering_observer_enabled: true
+    # Servo/wheel lag only; observer queries odom_stamp minus this (not odom age).
+    steering_actuator_delay_s: 0.11
+    steering_observer_window_s: 0.12
+    steering_observer_r: 0.0003
+    steering_observer_q0: 0.0000001
+    steering_observer_qa: 0.00000001
+    steering_bias_limit: 0.06
+    steering_accel_bias_limit: 0.02
 
     grid_forward: 10.0
