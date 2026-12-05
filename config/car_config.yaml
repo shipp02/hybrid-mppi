@@ -15,10 +15,6 @@ mppi_node:
     max_speed: 7.0             # cap on the scaled waypoint speeds and the published speed [m/s]
     min_speed: 0.0
     max_speed_lead: 1.0        # speed setpoint may run this far ahead of the measured speed [m/s]
-    update_raceline_service: /mppi/update_raceline  # live waypoint swap service (empty disables)
-    stationary_speed_threshold: 0.05   # max measured/commanded speed to allow live update [m/s]
-    stationary_odom_max_age_ms: 500.0  # reject live update if odometry is older than this [ms]
-    live_waypoints_apply_speed_scale: true  # multiply live waypoint speeds by speed_scale before max_speed cap
 
     # ------------------------------------------------------------ inputs & runtime
     odom_topic: /fusion/pose/odom
