@@ -21,10 +21,11 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Float32
+from std_msgs.msg import Float32, Float64MultiArray
 from visualization_msgs.msg import Marker
 
 from controller_config import MPPIConfig
+from steering_observer_diagnostics import Reason, VERSION, TOPIC as STEERING_OBSERVER_TOPIC
 import occupancy_grid as og
 from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, project_onto_spline,
                             sample_quintic_reference)
@@ -856,29 +857,70 @@ class SteeringBiasObserver:
                           self.cfg.STEERING_ACCEL_BIAS_LIMIT ** 2])
         self._speeds = []
         self._last_stamp = None
+        self.reason = Reason.RESET
+        self._measurement = (float('nan'),) * 6
+        self._clamped = (False, False)
 
     def observe(self, stamp_ns, speed, yaw_rate, age_ms, reset, history):
         """Accept each odometry stamp once; invalid samples never diffuse covariance."""
+        self._measurement = (float('nan'),) * 6
+        self._clamped = (False, False)
         if reset or (self._last_stamp is not None and stamp_ns < self._last_stamp):
             self.clear()
             return self.theta.copy()
         if not self.cfg.STEERING_OBSERVER_ENABLED:
+            self.reason = Reason.DISABLED
             return np.zeros(2)
         if stamp_ns == self._last_stamp:
+            self.reason = Reason.DUPLICATE
             return self.theta.copy()
         self._last_stamp = stamp_ns
         if not np.isfinite((speed, yaw_rate, age_ms)).all() or not 0 <= age_ms < 150:
             self._speeds.clear()
+            self.reason = (Reason.NONFINITE if not np.isfinite((speed, yaw_rate, age_ms)).all()
+                           else Reason.STALE)
             return self.theta.copy()
+        self.reason = self._assimilate_measurement(stamp_ns, speed, yaw_rate, history)
+        return self.theta.copy()
+
+    def _assimilate_measurement(self, stamp_ns, speed, yaw_rate, history):
+        """Align measurements, gate the bicycle regime, and assimilate valid residuals."""
         acceleration = self._observe_acceleration(stamp_ns, speed)
         applied = history.command_at(stamp_ns - round(self.cfg.STEERING_ACTUATOR_DELAY_S * 1e9))
-        if (acceleration is not None and np.isfinite(acceleration)
-                and applied is not None and np.isfinite(applied)
-                and speed > 1.5 and abs(speed * yaw_rate) < 0.75 * self.cfg.MAX_LAT_ACCEL):
-            residual = np.arctan(yaw_rate * turning_length(speed, self.cfg) / speed) - applied
-            if np.isfinite(residual):
-                self._update(residual, max(acceleration, 0.0))
-        return self.theta.copy()
+        self._measurement = (acceleration if acceleration is not None else float('nan'),
+                             applied if applied is not None else float('nan'),
+                             float('nan'), float('nan'), float('nan'), float('nan'))
+        if acceleration is None:
+            return Reason.ACCEL_WINDOW
+        if not np.isfinite(acceleration):
+            return Reason.NONFINITE
+        if applied is None:
+            return Reason.NO_STEERING_HISTORY
+        if not np.isfinite(applied):
+            return Reason.NONFINITE
+        if speed <= 1.5:
+            return Reason.LOW_SPEED
+        if abs(speed * yaw_rate) >= 0.75 * self.cfg.MAX_LAT_ACCEL:
+            return Reason.GRIP
+        residual = np.arctan(yaw_rate * turning_length(speed, self.cfg) / speed) - applied
+        if not np.isfinite(residual):
+            return Reason.NONFINITE
+        positive_acceleration = max(acceleration, 0.0)
+        prediction = self.theta[0] + self.theta[1] * positive_acceleration
+        innovation_variance = self._update(residual, positive_acceleration)
+        self._measurement = (acceleration, applied, residual, prediction,
+                             residual - prediction, innovation_variance)
+        return Reason.ACCEPTED
+
+    def diagnostic_data(self, tick_ns, stamp_ns, speed, yaw_rate, age_ms, reset):
+        """Fixed versioned Float64MultiArray payload; no formatting or JAX transfers."""
+        tick_sec, tick_nsec = divmod(int(tick_ns), 1_000_000_000)
+        odom_sec, odom_nsec = divmod(int(stamp_ns), 1_000_000_000)
+        return [float(value) for value in (
+            VERSION, tick_sec, tick_nsec, odom_sec, odom_nsec,
+            self.cfg.STEERING_OBSERVER_ENABLED, reset, self.reason, speed, yaw_rate, age_ms,
+            *self._measurement, *self.theta, self.P[0, 0], self.P[0, 1], self.P[1, 1],
+            *self._clamped)]
 
     def _observe_acceleration(self, stamp_ns, speed):
         """Least-squares speed slope over recent odometry (~0.12 s)."""
@@ -915,7 +957,9 @@ class SteeringBiasObserver:
         self.P = (correction @ self.P @ correction.T
                   + self.cfg.STEERING_OBSERVER_R * np.outer(gain, gain))
         limits = np.array([self.cfg.STEERING_BIAS_LIMIT, self.cfg.STEERING_ACCEL_BIAS_LIMIT])
+        self._clamped = tuple(np.abs(self.theta) > limits)
         np.clip(self.theta, -limits, limits, out=self.theta)
+        return float(innovation_variance)
 
 
 class MPPI(Node):
@@ -936,6 +980,9 @@ class MPPI(Node):
         self._steering_history = SentSteeringHistory(
             delay_steps, self.config.DT, self.config.STEERING_ACTUATOR_DELAY_S + 0.3)
         self._steering_observer = SteeringBiasObserver(self.config)
+        self._steering_observer_publisher = (
+            self.create_publisher(Float64MultiArray, STEERING_OBSERVER_TOPIC, 10)
+            if self.config.STEERING_OBSERVER_LOGGING else None)
         self._latest_yaw_rate = float('nan')
         self.get_logger().info(
             f'Steering delay: {delay_steps * self.config.DT:.3f} s ({delay_steps} rollout steps)')
@@ -1383,9 +1430,16 @@ class MPPI(Node):
         """Advance host observer using odometry time, not control publication time."""
         stamp = self._latest_odom_stamp
         stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-        return self._steering_observer.observe(
+        age_ms = stamp_age_ms(now.nanoseconds, stamp)
+        bias = self._steering_observer.observe(
             stamp_ns, self._latest_odom[3], self._latest_yaw_rate,
-            stamp_age_ms(now.nanoseconds, stamp), reset, self._steering_history)
+            age_ms, reset, self._steering_history)
+        if self._steering_observer_publisher is not None:
+            data = self._steering_observer.diagnostic_data(
+                now.nanoseconds, stamp_ns, self._latest_odom[3], self._latest_yaw_rate,
+                age_ms, reset)
+            self._steering_observer_publisher.publish(Float64MultiArray(data=data))
+        return bias
 
     def _publish_control_result(self, result, action, path_xy, observation, now):
         """Keep the state and grid on the device; publish what was read back."""

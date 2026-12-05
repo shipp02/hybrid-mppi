@@ -59,6 +59,7 @@ class MPPIConfig:
     PROGRESS_WEIGHT: float = 0.0
     STEERING_DELAY_S: float = 0.0  # from pose stamp to the wheels turning [s]
     STEERING_OBSERVER_ENABLED: bool = False
+    STEERING_OBSERVER_LOGGING: bool = False  # one binary diagnostic message per control tick
     STEERING_ACTUATOR_DELAY_S: float = 0.11  # wheel/servo lag only, excludes odom age
     STEERING_OBSERVER_WINDOW_S: float = 0.12
     STEERING_OBSERVER_R: float = 3e-4  # measurement variance [rad^2]

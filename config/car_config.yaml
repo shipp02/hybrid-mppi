@@ -84,6 +84,7 @@ mppi_node:
     steering_delay_s: 0.15
     # Host KF: effective steering = command + b0 + ba * max(acceleration, 0).
     steering_observer_enabled: true
+    steering_observer_logging: true
     # Servo/wheel lag only; observer queries odom_stamp minus this (not odom age).
     steering_actuator_delay_s: 0.11
     steering_observer_window_s: 0.12
