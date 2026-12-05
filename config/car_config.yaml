@@ -76,8 +76,8 @@ mppi_node:
     grip_margin: 0.85
     min_steer: -0.36           # real angles the servo reaches: right -0.364, left +0.381
     max_steer: 0.38            # (min turning radius: right 0.89 m, left 0.83 m)
-    min_accel: -5.0            # measured 3.2-3.3 m/s^2
-    max_accel: 5.0
+    min_accel: -3.2            # measured 3.2-3.3 m/s^2
+    max_accel: 3.2
     # Pose stamp -> wheels turning, measured 2026-11-30: pose age 0.02 + compute 0.012 + servo
     # 0.10 = 0.13 s, rounded to rollout steps of dt. (0.2 until then: 0.07 s too long.)
     # Rollouts apply the commands already sent during this time before the new plan.
