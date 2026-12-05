@@ -31,6 +31,12 @@ from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, pr
 from selected_path_publisher import PathPublisherProcess, PUBLISH_PERIOD
 from utils import shift_sequence
 
+UpdateRaceline = None
+try:
+    from raceline_msgs.srv import UpdateRaceline
+except ImportError:
+    pass
+
 
 # ---------------------------------------------------------------- vehicle model
 
@@ -626,6 +632,40 @@ def calc_waypoint_yaw(x, y):
     yaw = np.arctan2(delta[:, 1], delta[:, 0])
     return np.append(yaw, yaw[0]) if repeated_endpoint else yaw
 
+
+def decode_raceline_request(data, rows, cols):
+    """Validate and reshape a row-major UpdateRaceline payload into (N, 3|4) waypoints."""
+    rows = int(rows)
+    cols = int(cols)
+    if rows < 2:
+        raise ValueError(f'Raceline update requires at least 2 waypoints, got {rows}')
+    if cols not in (3, 4):
+        raise ValueError(f'Raceline update requires 3 or 4 columns, got {cols}')
+    arr = np.asarray(data, dtype=np.float64)
+    if arr.ndim != 1 or arr.size != rows * cols:
+        raise ValueError(f'Expected {rows * cols} values for {rows}x{cols} raceline, got {arr.size}')
+    return arr.reshape((rows, cols))
+
+
+def build_course_from_waypoints(raw_waypoints, speed_scale, max_speed, device=None):
+    """Validate waypoints, scale/cap speeds, and build the device-resident Course."""
+    if not 0.0 < speed_scale <= 2.0:
+        raise ValueError(f'speed_scale must lie in (0, 2], got {speed_scale}')
+    arr = np.asarray(raw_waypoints, dtype=np.float64)
+    if arr.ndim != 2 or arr.shape[1] not in (3, 4):
+        raise ValueError('Waypoint array must contain x,y,vel or x,y,theta,vel')
+    if len(arr) < 2 or not np.isfinite(arr).all():
+        raise ValueError('Waypoints must contain at least 2 finite rows')
+    if np.any(arr[:, -1] < 0.0):
+        raise ValueError('Waypoint speeds must be non-negative')
+    yaw = calc_waypoint_yaw(arr[:, 0], arr[:, 1])
+    speeds = np.minimum(arr[:, -1] * speed_scale, max_speed)
+    waypoints = np.column_stack((arr[:, :2], yaw, speeds))
+    course = make_course(waypoints)
+    if device is not None:
+        course = jax.device_put(course, device)
+    return waypoints, course
+
 def tunable_config_fields():
     """MPPIConfig fields settable from ROS; NX and NU are fixed."""
     return [field for field in fields(MPPIConfig) if field.name not in ('NX', 'NU')]
@@ -689,6 +729,22 @@ def stamp_age_ms(now_ns, stamp):
     if stamp is None:
         return float('nan')
     return (now_ns - (stamp.sec * 1_000_000_000 + stamp.nanosec)) * 1e-6
+
+
+def check_stationary(odom, odom_stamp, now_ns, commanded_speed, speed_setpoint,
+                     max_speed_tol, max_odom_age_ms):
+    """Return (True, '') when odometry is fresh and the car is stationary."""
+    if odom is None or not np.isfinite(odom).all():
+        return False, 'Odometry unavailable or non-finite; cannot verify car is stationary'
+    age_ms = stamp_age_ms(now_ns, odom_stamp)
+    if not np.isfinite(age_ms) or age_ms > max_odom_age_ms or age_ms < -max_odom_age_ms:
+        return False, f'Odometry is stale ({age_ms:.0f} ms; max {max_odom_age_ms:.0f} ms)'
+    if abs(float(odom[3])) > max_speed_tol:
+        return False, f'Car is moving (measured speed {odom[3]:.2f} > {max_speed_tol:.2f} m/s)'
+    if abs(float(commanded_speed)) > max_speed_tol or abs(float(speed_setpoint)) > max_speed_tol:
+        return False, (f'Controller is commanding motion (drive {commanded_speed:.2f}, '
+                       f'setpoint {speed_setpoint:.2f} m/s)')
+    return True, ''
 
 
 class ControlMetricsPublisher:
@@ -766,12 +822,7 @@ class MPPI(Node):
         self._last_drive_command = np.zeros(2)  # [steering, speed] as published
         self._speed_setpoint = 0.0
 
-        self.control_state = ControllerState(
-            jax.random.PRNGKey(0),
-            jnp.zeros((self.config.H, self.config.NU)),
-            jnp.broadcast_to(
-                jnp.array(self.config.U_STD), (self.config.H, self.config.NU)),
-        )
+        self.control_state = self._initial_control_state()
         self.last_stamp = None
         self.last_x0 = None
 
@@ -822,57 +873,7 @@ class MPPI(Node):
         # TODO: load the waypoints of `track` from the package's installed waypoints/ folder:
         #       os.path.join(get_package_share_directory('hybrid_mppi'), 'waypoints', <your csv>)
         #       (ament_index_python.packages). A path like /home/you/... only exists on your laptop.
-        waypoint_path = os.path.join(
-            get_package_share_directory('hybrid_mppi'),
-            'waypoints',
-            track if track.endswith('.csv') else track + '.csv'
-        )
-        with open(waypoint_path, encoding='utf-8') as waypoint_file:
-            header = waypoint_file.readline().strip().replace(' ', '').lower()
-        if header != 'x,y,yaw,speed_ratio':
-            raise ValueError('Waypoint CSV header must be x,y,yaw,speed_ratio; convert legacy m/s CSVs first')
-        self.waypoints = np.loadtxt(
-            waypoint_path, delimiter=',', skiprows=1
-        )
-        self.waypoints = np.atleast_2d(self.waypoints)
-        if self.waypoints.shape[1] != 4 or len(self.waypoints) < 2:
-            raise ValueError('Waypoint CSV must contain at least two x,y,yaw,speed_ratio rows')
-        ratios = self.waypoints[:, 3]
-        if not np.isfinite(self.waypoints).all() or np.any((ratios < 0) | (ratios > 1)):
-            raise ValueError('Waypoint values must be finite and speed ratios must be in [0, 1]; convert legacy m/s CSVs first')
-        v_min = float(self.get_parameter('raceline_v_min').value)
-        v_max = float(self.get_parameter('raceline_v_max').value)
-        if not np.isfinite(v_min) or not np.isfinite(v_max) or not 0 <= v_min < v_max:
-            raise ValueError('raceline_v_min and raceline_v_max must be finite, with 0 <= min < max')
-        self.waypoints[:, 3] = v_min + ratios * (v_max - v_min)
-        yaw = calc_waypoint_yaw(self.waypoints[:, 0], self.waypoints[:, 1])
-        self.waypoints = np.column_stack((
-            self.waypoints[:, :2], yaw, self.waypoints[:, -1],
-        ))
-        d = np.diff(self.waypoints[:, :2], axis=0)
-        yaw = np.arctan2(d[:, 1], d[:, 0])
-        yaw = np.append(yaw, yaw[-1])
-        # speed_scale multiplies the waypoint speeds, max_speed caps them, and feasible_speeds
-        # lowers them to what the grip, the brakes and the motor allow: a high scale or cap
-        # makes the straights faster, never the bends. (The reference must not outrun the
-        # car, or the x/y targets run ahead and cut corners.)
-        speed_scale = float(self.get_parameter('speed_scale').value)
-        if not 0.0 < speed_scale <= 2.0:
-            raise ValueError(f'speed_scale must lie in (0, 2], got {speed_scale}')
-        wanted = np.minimum(self.waypoints[:, 3] * speed_scale, self.config.MAX_SPEED)
-        self.waypoints[:, 3] = feasible_speeds(self.waypoints[:, :2], wanted, self.config)
-        lowered = wanted - self.waypoints[:, 3]
-        self.get_logger().info(
-            f'Waypoint speeds x {speed_scale:g}, capped at {self.config.MAX_SPEED:g}: '
-            f'{wanted.min():.2f} .. {wanted.max():.2f} m/s; drivable (grip '
-            f'{self.config.GRIP_MARGIN * self.config.MAX_LAT_ACCEL:.1f} m/s^2 in bends, braking '
-            f'{-self.config.MIN_ACCEL:g}, acceleration {self.config.MAX_ACCEL:g} m/s^2): '
-            f'{self.waypoints[:, 3].min():.2f} .. {self.waypoints[:, 3].max():.2f} m/s, lowered at '
-            f'{np.mean(lowered > 0.05):.0%} of the points, by up to {lowered.max():.2f} m/s')
-        # Fixed course geometry: fit the spline once, upload once.
-        self.course = jax.device_put(make_course(np.column_stack((
-            self.waypoints[:, :2], yaw, self.waypoints[:, 3],
-        ))), self.device)
+        self._load_initial_course(track)
 
         self.declare_parameter('publish_top_paths', False)
         self.publish_top_paths_enabled = self.get_parameter('publish_top_paths').value
@@ -884,6 +885,7 @@ class MPPI(Node):
         self.publish_selected_paths_enabled = self.get_parameter('publish_selected_paths').value
         self.declare_parameter('path_frame', 'map')
         self._publish_waypoints()
+        self._declare_live_raceline_service()
         self.path_publisher = (
             PathPublisherProcess(
                 self.config.H + 1, self.get_parameter('path_frame').value,
@@ -895,6 +897,116 @@ class MPPI(Node):
 
         self._sensor_wait_started_at = time.perf_counter()
         self.get_logger().info(f'MPPI initialized on {track}; waiting for odometry and LiDAR scan')
+
+    def _initial_control_state(self, key=None):
+        """Return a zeroed plan with configured sampling standard deviation."""
+        return ControllerState(
+            jax.random.PRNGKey(0) if key is None else key,
+            jnp.zeros((self.config.H, self.config.NU)),
+            jnp.broadcast_to(
+                jnp.array(self.config.U_STD), (self.config.H, self.config.NU)),
+        )
+
+    def _clear_control_stats(self):
+        """Reset steady-state latency and period accumulators after compilation."""
+        self._control_latencies.clear()
+        self._control_periods.clear()
+        self._last_control_start = None
+        self._stats_window_start = None
+
+    def _load_initial_course(self, track):
+        """Load the configured track CSV and upload its spline to the device."""
+        waypoint_path = os.path.join(
+            get_package_share_directory('hybrid_mppi'),
+            'waypoints',
+            track if track.endswith('.csv') else track + '.csv',
+        )
+        raw_waypoints = np.loadtxt(waypoint_path, delimiter=',', skiprows=1, ndmin=2)
+        speed_scale = float(self.get_parameter('speed_scale').value)
+        # speed_scale multiplies the waypoint speeds; max_speed then caps them. (The reference
+        # must not outrun the car, or the x/y targets run ahead and cut corners.)
+        self.waypoints, self.course = build_course_from_waypoints(
+            raw_waypoints, speed_scale, self.config.MAX_SPEED, self.device)
+        self.get_logger().info(
+            f'Waypoint speeds x {speed_scale:g}, capped at {self.config.MAX_SPEED:g}: '
+            f'{self.waypoints[:, 3].min():.2f} .. {self.waypoints[:, 3].max():.2f} m/s')
+
+    def _declare_live_raceline_service(self):
+        """Declare live-update parameters and register the raceline service if enabled."""
+        self.declare_parameter('update_raceline_service', '/mppi/update_raceline')
+        self.declare_parameter('stationary_speed_threshold', 0.05)
+        self.declare_parameter('stationary_odom_max_age_ms', 500.0)
+        self.declare_parameter('live_waypoints_apply_speed_scale', True)
+        service_name = str(self.get_parameter('update_raceline_service').value)
+        self._stationary_speed_threshold = float(
+            self.get_parameter('stationary_speed_threshold').value)
+        self._stationary_odom_max_age_ms = float(
+            self.get_parameter('stationary_odom_max_age_ms').value)
+        self._live_apply_speed_scale = bool(
+            self.get_parameter('live_waypoints_apply_speed_scale').value)
+        if self._stationary_speed_threshold < 0.0:
+            raise ValueError('stationary_speed_threshold must be non-negative')
+        if self._stationary_odom_max_age_ms <= 0.0:
+            raise ValueError('stationary_odom_max_age_ms must be positive')
+        self.update_raceline_service = None
+        if not service_name:
+            return
+        if UpdateRaceline is None:
+            self.get_logger().warning(
+                f'raceline_msgs not available; skipping {service_name} service')
+            return
+        self.update_raceline_service = self.create_service(
+            UpdateRaceline, service_name, self.update_raceline_callback)
+        self.get_logger().info(f'Live raceline update service ready at {service_name}')
+
+    def _apply_course_update(self, new_waypoints, new_course, now):
+        """Swap course while stopped, re-warming JAX if spline segment count changed."""
+        self._publish_stop(now)
+        rejit_needed = (new_course.spline.coeffs.shape[0]
+                        != self.course.spline.coeffs.shape[0])
+        self.waypoints = new_waypoints
+        self.course = new_course
+        self.control_state = self._initial_control_state(key=self.control_state.key)
+        self.last_x0 = None
+        recompiled = rejit_needed and self.grid is not None
+        if recompiled:
+            self._warm_up()
+            self._clear_control_stats()
+        self._refresh_waypoints_marker()
+        return recompiled
+
+    def update_raceline_callback(self, request, response):
+        """Replace the active course when the car is stationary and waypoints validate."""
+        now = self.get_clock().now()
+        ok, reason = check_stationary(
+            self._latest_odom, self._latest_odom_stamp, now.nanoseconds,
+            self._last_drive_command[1], self._speed_setpoint,
+            self._stationary_speed_threshold, self._stationary_odom_max_age_ms)
+        if not ok:
+            self.get_logger().warning(f'Rejected live raceline update: {reason}')
+            response.success = False
+            response.message = reason
+            return response
+        try:
+            raw = decode_raceline_request(request.data, request.rows, request.cols)
+            speed_scale = (float(self.get_parameter('speed_scale').value)
+                           if self._live_apply_speed_scale else 1.0)
+            new_waypoints, new_course = build_course_from_waypoints(
+                raw, speed_scale, self.config.MAX_SPEED, self.device)
+        except ValueError as exc:
+            self.get_logger().warning(f'Invalid live raceline update: {exc}')
+            response.success = False
+            response.message = str(exc)
+            return response
+
+        recompiled = self._apply_course_update(new_waypoints, new_course, now)
+        msg = (f'Updated {len(new_waypoints)} waypoints '
+               f'({new_waypoints[:, 3].min():.2f}..{new_waypoints[:, 3].max():.2f} m/s'
+               f'{", recompiled" if recompiled else ""})')
+        self.get_logger().info(msg)
+        response.success = True
+        response.message = msg
+        return response
 
     def _publish_waypoints(self):
         """Publish the course now and once per second with a fresh stamp.
@@ -911,6 +1023,10 @@ class MPPI(Node):
         self.waypoints_marker = self._waypoints_marker()
         self._republish_waypoints()
         self.waypoints_timer = self.create_timer(1.0, self._republish_waypoints)
+
+    def _refresh_waypoints_marker(self):
+        self.waypoints_marker = self._waypoints_marker()
+        self._republish_waypoints()
 
     def _republish_waypoints(self):
         self.waypoints_marker.header.stamp = self.get_clock().now().to_msg()
@@ -1048,10 +1164,7 @@ class MPPI(Node):
             f'Occupancy grid ready in {time.perf_counter() - grid_start:.3f} s; starting JAX warmup')
         self._warm_up()
         # Compilation pauses are not steady-state control-loop measurements.
-        self._control_latencies.clear()
-        self._control_periods.clear()
-        self._last_control_start = None
-        self._stats_window_start = None
+        self._clear_control_stats()
         self._grid_frames = frames
         return True
 
