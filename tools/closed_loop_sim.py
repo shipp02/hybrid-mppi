@@ -61,6 +61,8 @@ def parse():
     ap.add_argument('--act-delay', type=float, default=0.10)
     ap.add_argument('--steer-rate', type=float, default=2.5)
     ap.add_argument('--grip', type=float, default=3.7, help='lateral acceleration limit [m/s^2], 0 = none')
+    ap.add_argument('--understeer', type=float, default=0.012,
+                    help="the simulated car's yaw rate is v tan(steering) / (WB + this x v^2); 0 = kinematic")
     ap.add_argument('--start-s', type=float, default=None, help='start this far along the route [m]')
     ap.add_argument('--start-speed', type=float, default=None)
     ap.add_argument('--box-s', type=float, default=None, help='obstacle at this arc length [m]')
@@ -230,7 +232,7 @@ def main():
         delta += np.clip(steer_target - delta, -a.steer_rate * H_SIM, a.steer_rate * H_SIM)
         dv = np.clip(speed_target - x[3], -3.3 * H_SIM, 3.3 * H_SIM)
         x[3] = max(x[3] + dv, 0.0)
-        yaw_rate = x[3] * np.tan(delta) / c.MPPIConfig().WB
+        yaw_rate = x[3] * np.tan(delta) / (c.MPPIConfig().WB + a.understeer * x[3] ** 2)
         if a.grip > 0:   # friction ellipse: accelerating or braking leaves less for turning
             cap = a.grip * np.sqrt(max(1.0 - (dv / H_SIM / 4.4) ** 2, 0.0)) / max(x[3], 0.1)
             sliding += abs(yaw_rate) > cap
