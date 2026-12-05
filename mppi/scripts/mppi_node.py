@@ -21,11 +21,10 @@ from rclpy.node import Node
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
-from std_msgs.msg import Float32, Float64MultiArray
+from std_msgs.msg import Float32
 from visualization_msgs.msg import Marker
 
 from controller_config import MPPIConfig
-from steering_observer_diagnostics import Reason, VERSION, TOPIC as STEERING_OBSERVER_TOPIC
 import occupancy_grid as og
 from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, project_onto_spline,
                             sample_quintic_reference)
@@ -59,7 +58,7 @@ def turning_length(v, cfg):
     return cfg.WB + cfg.UNDERSTEER * v ** 2
 
 
-def dynamics(x, u, cfg, steering_bias=(0.0, 0.0)):
+def dynamics(x, u, cfg):
     """Bicycle with understeer and a grip limit: state [x, y, yaw, v], input [a, delta].
 
     Below the grip limit the yaw rate is v tan(delta) / turning_length(v). On the race
@@ -73,22 +72,21 @@ def dynamics(x, u, cfg, steering_bias=(0.0, 0.0)):
     """
     _, _, yaw, v = x
     a, delta = u
-    delta = delta + steering_bias[0] + steering_bias[1] * jnp.maximum(a, 0.0)
     grip = cfg.MAX_LAT_ACCEL / jnp.maximum(jnp.abs(v), 0.1)
     yaw_rate = jnp.clip(v * jnp.tan(delta) / turning_length(v, cfg), -grip, grip)
     return jnp.array([v * jnp.cos(yaw), v * jnp.sin(yaw), yaw_rate, a])
 
 
-def step(x, u, cfg, steering_bias=(0.0, 0.0)):
+def step(x, u, cfg):
     """RK4 step over DT, with the acceleration bounded so the speed stays in range."""
     lower = jnp.minimum(cfg.MAX_ACCEL, (cfg.MIN_SPEED - x[3]) / cfg.DT)
     upper = jnp.maximum(cfg.MIN_ACCEL, (cfg.MAX_SPEED - x[3]) / cfg.DT)
     u = u.at[0].set(jnp.clip(jnp.clip(u[0], cfg.MIN_ACCEL, cfg.MAX_ACCEL), lower, upper))
     dt = cfg.DT
-    k1 = dynamics(x, u, cfg, steering_bias)
-    k2 = dynamics(x + 0.5 * dt * k1, u, cfg, steering_bias)
-    k3 = dynamics(x + 0.5 * dt * k2, u, cfg, steering_bias)
-    k4 = dynamics(x + dt * k3, u, cfg, steering_bias)
+    k1 = dynamics(x, u, cfg)
+    k2 = dynamics(x + 0.5 * dt * k1, u, cfg)
+    k3 = dynamics(x + 0.5 * dt * k2, u, cfg)
+    k4 = dynamics(x + dt * k3, u, cfg)
     return x + (dt / 6.0) * (k1 + 2.0 * k2 + 2.0 * k3 + k4)
 
 
@@ -101,10 +99,10 @@ def apply_steering_delay(U, steering_prefix, steps):
     return U.at[:, 1].set(jnp.concatenate((steering_prefix, U[:-steps, 1])))
 
 
-def simulate(x0, U, cfg, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def simulate(x0, U, cfg, steering_prefix=None):
     """States x_0 ... x_H of one control sequence, shape (H+1, NX)."""
     def f(x, u):
-        x = step(x, u, cfg, steering_bias)
+        x = step(x, u, cfg)
         return x, x
 
     applied = apply_steering_delay(U, steering_prefix, cfg.steering_delay_steps)
@@ -112,10 +110,9 @@ def simulate(x0, U, cfg, steering_prefix=None, steering_bias=(0.0, 0.0)):
     return jnp.concatenate((x0[jnp.newaxis, :], states), axis=0)
 
 
-def rollout(x0, U, cfg, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def rollout(x0, U, cfg, steering_prefix=None):
     """simulate() for every sampled sequence, shape (T, H+1, NX)."""
-    return jax.vmap(simulate, in_axes=(None, 0, None, None, None))(
-        x0, U, cfg, steering_prefix, steering_bias)
+    return jax.vmap(simulate, in_axes=(None, 0, None, None))(x0, U, cfg, steering_prefix)
 
 
 # ---------------------------------------------------------------- frames
@@ -287,19 +284,19 @@ def mppi_weights(S, cfg, mask=None):
 DEPTH_TOLERANCE = 0.02  # [m] depths this close count as equal (the grid has 5 cm cells)
 
 
-def plan_depth(U, x0, cfg, grid, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def plan_depth(U, x0, cfg, grid, steering_prefix=None):
     """How deep the rollout of U goes into an inflated obstacle zone [m]; 0 if it stays clear."""
-    nominal = simulate(x0, U, cfg, steering_prefix, steering_bias)
+    nominal = simulate(x0, U, cfg, steering_prefix)
     clearance = grid.clearance(trajectory_to_grid_frame(nominal[1:], grid, cfg))
     return jnp.max(jnp.maximum(grid.spec.inflation_radius - clearance, 0.0))
 
 
-def plan_collides(U, x0, cfg, grid, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def plan_collides(U, x0, cfg, grid, steering_prefix=None):
     """Whether the rollout of U enters an inflated obstacle zone."""
-    return plan_depth(U, x0, cfg, grid, steering_prefix, steering_bias) > 0
+    return plan_depth(U, x0, cfg, grid, steering_prefix) > 0
 
 
-def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def brake_before_collision(U, x0, cfg, grid, steering_prefix=None):
     """Limit the speed when the plan runs into an obstacle ahead.
 
     Contact means the plan's path comes closer than half the car width (0.16 m) to
@@ -309,7 +306,7 @@ def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, steering_bias
     after the distance driven while the command takes effect (the same delay as the
     steering). A plan that steers away from the obstacle is not limited.
     """
-    nominal = simulate(x0, U, cfg, steering_prefix, steering_bias)
+    nominal = simulate(x0, U, cfg, steering_prefix)
     local = trajectory_to_car_frame(nominal[1:], x0[0], x0[1], x0[2])
     grid_traj = trajectory_to_grid_frame(nominal[1:], grid, cfg)
     touching = grid.clearance(grid_traj) < 0.16
@@ -333,7 +330,7 @@ def reference_side(X, ref):
 
 
 def pass_on_one_side(U, weights, samples, X, S, costs, depths, ref, x0, cfg, grid,
-                     steering_prefix=None, steering_bias=(0.0, 0.0)):
+                     steering_prefix=None):
     """Keep the weighted mean unless it goes deeper into an obstacle zone than needed.
 
     depths[k] is how deep sample k goes into an inflated zone (0: it stays clear).
@@ -352,14 +349,14 @@ def pass_on_one_side(U, weights, samples, X, S, costs, depths, ref, x0, cfg, gri
     one_side = least & (side == side[best])
     side_weights = mppi_weights(S, cfg, one_side)
     side_mean = jnp.sum(side_weights[:, :, None] * samples, axis=0)
-    side_depth = plan_depth(side_mean, x0, cfg, grid, steering_prefix, steering_bias)
+    side_depth = plan_depth(side_mean, x0, cfg, grid, steering_prefix)
     side_mean = jnp.where(side_depth > depths[best] + DEPTH_TOLERANCE, samples[best], side_mean)
-    use_side = plan_depth(U, x0, cfg, grid, steering_prefix, steering_bias) > jnp.min(depths) + DEPTH_TOLERANCE
+    use_side = plan_depth(U, x0, cfg, grid, steering_prefix) > jnp.min(depths) + DEPTH_TOLERANCE
     outputs = (jnp.where(use_side, side_mean, U), jnp.where(use_side, side_weights, weights))
     return (*outputs, use_side)
 
 
-def applied_acceleration(U, x0, cfg, steering_prefix=None, steering_bias=(0.0, 0.0)):
+def applied_acceleration(U, x0, cfg, steering_prefix=None):
     """U with the accelerations the car will really apply along its rollout.
 
     step() cuts the acceleration off where the speed would leave [MIN_SPEED, MAX_SPEED].
@@ -367,7 +364,7 @@ def applied_acceleration(U, x0, cfg, steering_prefix=None, steering_bias=(0.0, 0
     sample costs the same, so the mean wanders below zero and the samples around it,
     all braking, cannot start the car again (it stood for seconds after a brief stop).
     """
-    speed = simulate(x0, U, cfg, steering_prefix, steering_bias)[:, 3]
+    speed = simulate(x0, U, cfg, steering_prefix)[:, 3]
     return U.at[:, 0].set(jnp.diff(speed) / cfg.DT)
 
 
@@ -381,14 +378,14 @@ class MPPIUpdate(NamedTuple):
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False, route=None, steering_bias=(0.0, 0.0)):
+                export_top_paths=False, route=None):
     """Sample around U, roll out, weight by cost-to-go, average.
 
     The average is over the samples around the current plan only. If it runs into an
     obstacle, pass_on_one_side picks among all samples, the escape candidates included.
     """
     samples = sample_controls(key, U, U_std, cfg)
-    X = rollout(x0, samples, cfg, steering_prefix, steering_bias)
+    X = rollout(x0, samples, cfg, steering_prefix)
     parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
         X, samples, ref, cfg, grid, route)
     C = total_cost(parts)
@@ -397,8 +394,8 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
     U_new = jnp.sum(weights[:, :, None] * samples, axis=0)
     U_new, weights, one_side = pass_on_one_side(
         U_new, weights, samples, X, S, C, jnp.max(parts['depth'], axis=1), ref, x0, cfg, grid,
-        steering_prefix, steering_bias)
-    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix, steering_bias)
+        steering_prefix)
+    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix)
 
     std = U_std
     if cfg.COV_UPDATE:
@@ -407,7 +404,7 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
         std = (1.0 - cfg.COV_ALPHA) * U_std + cfg.COV_ALPHA * jnp.sqrt(variance)
         std = jnp.clip(std, jnp.array(cfg.U_STD_MIN), jnp.array(cfg.U_STD))
     top = select_top_paths(X, C, parts) if export_top_paths else None
-    U_new = applied_acceleration(U_new, x0, cfg, steering_prefix, steering_bias)
+    U_new = applied_acceleration(U_new, x0, cfg, steering_prefix)
     return MPPIUpdate(U_new, std, X, weights, one_side, top)
 
 
@@ -426,7 +423,6 @@ class ControlObservation(NamedTuple):
     reset: jax.Array
     steering_prefix: jax.Array | None = None
     scan_pose: jax.Array | None = None  # pose the scan was taken at; default x0
-    steering_bias: jax.Array | None = None  # dynamic (b0, ba); None means zero
 
 
 class ControlResult(NamedTuple):
@@ -569,16 +565,12 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
     reference = build_reference(x0, course, cfg)
     key, sample_key = jax.random.split(state.key)
     route = route_ahead(x0, course, cfg) if cfg.RACE_MODE else None
-    steering_bias = (jnp.zeros(2, dtype=x0.dtype) if observation.steering_bias is None
-                     else observation.steering_bias)
     update = mppi_update(sample_key, state.U, state.U_std, x0, reference, cfg, grid,
                          steering_prefix=observation.steering_prefix,
-                         export_top_paths=export_top_paths, route=route,
-                         steering_bias=steering_bias)
+                         export_top_paths=export_top_paths, route=route)
     path_xy = None
     if export_path:
-        path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix,
-                           steering_bias)[:, :2]
+        path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]
     return ControlResult(ControllerState(key, update.controls, update.std), grid,
                          update.controls[0], path_xy, update.one_side, update.top_paths, reference)
 
@@ -589,9 +581,8 @@ def pack_observation(observation):
     """Host side: the observation as one float32 vector (see packed_control_step)."""
     scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
     prefix = () if observation.steering_prefix is None else observation.steering_prefix
-    bias = (0.0, 0.0) if observation.steering_bias is None else observation.steering_bias
     return np.concatenate((observation.x0, (observation.elapsed, observation.reset), prefix,
-                           scan_pose, bias, observation.ranges)).astype(np.float32)
+                           scan_pose, observation.ranges)).astype(np.float32)
 
 
 def unpack_observation(packed, cfg):
@@ -599,9 +590,8 @@ def unpack_observation(packed, cfg):
     flags, prefix = cfg.NX, cfg.NX + 2
     scan_pose = prefix + cfg.steering_delay_steps
     return ControlObservation(
-        packed[:cfg.NX], packed[scan_pose + 5:], packed[flags], packed[flags + 1] > 0.5,
-        packed[prefix:scan_pose] if cfg.steering_delay_steps else None,
-        packed[scan_pose:scan_pose + 3], packed[scan_pose + 3:scan_pose + 5])
+        packed[:cfg.NX], packed[scan_pose + 3:], packed[flags], packed[flags + 1] > 0.5,
+        packed[prefix:scan_pose] if cfg.steering_delay_steps else None, packed[scan_pose:scan_pose + 3])
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
@@ -807,8 +797,7 @@ class ControlMetricsPublisher:
 class SentSteeringHistory:
     """Retain the delay window and the command already active at its start."""
 
-    def __init__(self, steps, dt, retention_s=0.0):
-        self._retention_ns = max(round(retention_s * 1e9), round(steps * dt * 1e9))
+    def __init__(self, steps, dt):
         self._steps = steps
         self._step_ns = round(dt * 1e9)
         self._commands = []
@@ -821,16 +810,9 @@ class SentSteeringHistory:
             commands[-1] = (stamp_ns, steering)
         else:
             commands.append((stamp_ns, steering))
-        cutoff = stamp_ns - self._retention_ns
+        cutoff = stamp_ns - self._steps * self._step_ns
         while len(commands) > 1 and commands[1][0] <= cutoff:
             commands.pop(0)
-
-    def command_at(self, stamp_ns):
-        """Zero-order hold at measurement time; None when history cannot cover it."""
-        for stamp, angle in reversed(self._commands):
-            if stamp <= stamp_ns:
-                return angle
-        return None
 
     def prefix_at(self, stamp_ns):
         prefix = np.zeros(self._steps, dtype=np.float32)
@@ -842,124 +824,6 @@ class SentSteeringHistory:
         known = indices >= 0
         prefix[known] = np.asarray(angles, dtype=np.float32)[indices[known]]
         return prefix
-
-
-class SteeringBiasObserver:
-    """Host-only two-state KF for effective steering minus sent steering."""
-
-    def __init__(self, cfg):
-        self.cfg = cfg
-        self.clear()
-
-    def clear(self):
-        self.theta = np.zeros(2)
-        self.P = np.diag([self.cfg.STEERING_BIAS_LIMIT ** 2,
-                          self.cfg.STEERING_ACCEL_BIAS_LIMIT ** 2])
-        self._speeds = []
-        self._last_stamp = None
-        self.reason = Reason.RESET
-        self._measurement = (float('nan'),) * 6
-        self._clamped = (False, False)
-
-    def observe(self, stamp_ns, speed, yaw_rate, age_ms, reset, history):
-        """Accept each odometry stamp once; invalid samples never diffuse covariance."""
-        self._measurement = (float('nan'),) * 6
-        self._clamped = (False, False)
-        if reset or (self._last_stamp is not None and stamp_ns < self._last_stamp):
-            self.clear()
-            return self.theta.copy()
-        if not self.cfg.STEERING_OBSERVER_ENABLED:
-            self.reason = Reason.DISABLED
-            return np.zeros(2)
-        if stamp_ns == self._last_stamp:
-            self.reason = Reason.DUPLICATE
-            return self.theta.copy()
-        self._last_stamp = stamp_ns
-        if not np.isfinite((speed, yaw_rate, age_ms)).all() or not 0 <= age_ms < 150:
-            self._speeds.clear()
-            self.reason = (Reason.NONFINITE if not np.isfinite((speed, yaw_rate, age_ms)).all()
-                           else Reason.STALE)
-            return self.theta.copy()
-        self.reason = self._assimilate_measurement(stamp_ns, speed, yaw_rate, history)
-        return self.theta.copy()
-
-    def _assimilate_measurement(self, stamp_ns, speed, yaw_rate, history):
-        """Align measurements, gate the bicycle regime, and assimilate valid residuals."""
-        acceleration = self._observe_acceleration(stamp_ns, speed)
-        applied = history.command_at(stamp_ns - round(self.cfg.STEERING_ACTUATOR_DELAY_S * 1e9))
-        self._measurement = (acceleration if acceleration is not None else float('nan'),
-                             applied if applied is not None else float('nan'),
-                             float('nan'), float('nan'), float('nan'), float('nan'))
-        if acceleration is None:
-            return Reason.ACCEL_WINDOW
-        if not np.isfinite(acceleration):
-            return Reason.NONFINITE
-        if applied is None:
-            return Reason.NO_STEERING_HISTORY
-        if not np.isfinite(applied):
-            return Reason.NONFINITE
-        if speed <= 1.5:
-            return Reason.LOW_SPEED
-        if abs(speed * yaw_rate) >= 0.75 * self.cfg.MAX_LAT_ACCEL:
-            return Reason.GRIP
-        residual = np.arctan(yaw_rate * turning_length(speed, self.cfg) / speed) - applied
-        if not np.isfinite(residual):
-            return Reason.NONFINITE
-        positive_acceleration = max(acceleration, 0.0)
-        prediction = self.theta[0] + self.theta[1] * positive_acceleration
-        innovation_variance = self._update(residual, positive_acceleration)
-        self._measurement = (acceleration, applied, residual, prediction,
-                             residual - prediction, innovation_variance)
-        return Reason.ACCEPTED
-
-    def diagnostic_data(self, tick_ns, stamp_ns, speed, yaw_rate, age_ms, reset):
-        """Fixed versioned Float64MultiArray payload; no formatting or JAX transfers."""
-        tick_sec, tick_nsec = divmod(int(tick_ns), 1_000_000_000)
-        odom_sec, odom_nsec = divmod(int(stamp_ns), 1_000_000_000)
-        return [float(value) for value in (
-            VERSION, tick_sec, tick_nsec, odom_sec, odom_nsec,
-            self.cfg.STEERING_OBSERVER_ENABLED, reset, self.reason, speed, yaw_rate, age_ms,
-            *self._measurement, *self.theta, self.P[0, 0], self.P[0, 1], self.P[1, 1],
-            *self._clamped)]
-
-    def _observe_acceleration(self, stamp_ns, speed):
-        """Least-squares speed slope over recent odometry (~0.12 s)."""
-        self._speeds.append((stamp_ns, speed))
-        cutoff = stamp_ns - round(self.cfg.STEERING_OBSERVER_WINDOW_S * 1e9)
-        while len(self._speeds) > 1 and self._speeds[0][0] < cutoff:
-            self._speeds.pop(0)
-        if len(self._speeds) < 2:
-            return None
-        span = (stamp_ns - self._speeds[0][0]) * 1e-9
-        if span < 0.5 * self.cfg.STEERING_OBSERVER_WINDOW_S:
-            return None
-        # Tiny windows: scalar sums avoid NumPy allocation/reduction overhead.
-        count = len(self._speeds)
-        mean_time = sum((stamp - stamp_ns) * 1e-9 for stamp, _ in self._speeds) / count
-        mean_speed = sum(value for _, value in self._speeds) / count
-        covariance = variance = 0.0
-        for stamp, value in self._speeds:
-            centered_time = (stamp - stamp_ns) * 1e-9 - mean_time
-            covariance += centered_time * (value - mean_speed)
-            variance += centered_time ** 2
-        return covariance / variance
-
-    def _update(self, residual, positive_acceleration):
-        """Provided KF equations, Joseph covariance, then physical safety clamps."""
-        phi = np.array([1.0, positive_acceleration])
-        self.P += np.diag([self.cfg.STEERING_OBSERVER_Q0,
-                           self.cfg.STEERING_OBSERVER_QA if positive_acceleration > 0.5 else 0.0])
-        projected = self.P @ phi
-        innovation_variance = phi @ projected + self.cfg.STEERING_OBSERVER_R
-        gain = projected / innovation_variance
-        self.theta += gain * (residual - phi @ self.theta)
-        correction = np.eye(2) - np.outer(gain, phi)
-        self.P = (correction @ self.P @ correction.T
-                  + self.cfg.STEERING_OBSERVER_R * np.outer(gain, gain))
-        limits = np.array([self.cfg.STEERING_BIAS_LIMIT, self.cfg.STEERING_ACCEL_BIAS_LIMIT])
-        self._clamped = tuple(np.abs(self.theta) > limits)
-        np.clip(self.theta, -limits, limits, out=self.theta)
-        return float(innovation_variance)
 
 
 class MPPI(Node):
@@ -977,13 +841,7 @@ class MPPI(Node):
         track = self.get_parameter('track').value
         self.config = self._declare_controller_config()
         delay_steps = self.config.steering_delay_steps
-        self._steering_history = SentSteeringHistory(
-            delay_steps, self.config.DT, self.config.STEERING_ACTUATOR_DELAY_S + 0.3)
-        self._steering_observer = SteeringBiasObserver(self.config)
-        self._steering_observer_publisher = (
-            self.create_publisher(Float64MultiArray, STEERING_OBSERVER_TOPIC, 10)
-            if self.config.STEERING_OBSERVER_LOGGING else None)
-        self._latest_yaw_rate = float('nan')
+        self._steering_history = SentSteeringHistory(delay_steps, self.config.DT)
         self.get_logger().info(
             f'Steering delay: {delay_steps * self.config.DT:.3f} s ({delay_steps} rollout steps)')
 
@@ -1285,7 +1143,6 @@ class MPPI(Node):
             self.get_logger().error(str(exc), throttle_duration_sec=1.0)
             self._publish_stop(self.get_clock().now())
             return
-        self._latest_yaw_rate = float(msg.twist.twist.angular.z)
         self._latest_odom_stamp = msg.header.stamp
         self._odom_child_frame = msg.child_frame_id if msg.child_frame_id else 'odom'
 
@@ -1423,23 +1280,7 @@ class MPPI(Node):
                            if self.config.steering_delay_steps else None)
         return ControlObservation(
             x0.astype(np.float32), ranges, np.float32(elapsed), np.bool_(reset),
-            steering_prefix, self._latest_scan_pose,
-            self._observe_steering_bias(now, reset))
-
-    def _observe_steering_bias(self, now, reset):
-        """Advance host observer using odometry time, not control publication time."""
-        stamp = self._latest_odom_stamp
-        stamp_ns = stamp.sec * 1_000_000_000 + stamp.nanosec
-        age_ms = stamp_age_ms(now.nanoseconds, stamp)
-        bias = self._steering_observer.observe(
-            stamp_ns, self._latest_odom[3], self._latest_yaw_rate,
-            age_ms, reset, self._steering_history)
-        if self._steering_observer_publisher is not None:
-            data = self._steering_observer.diagnostic_data(
-                now.nanoseconds, stamp_ns, self._latest_odom[3], self._latest_yaw_rate,
-                age_ms, reset)
-            self._steering_observer_publisher.publish(Float64MultiArray(data=data))
-        return bias
+            steering_prefix, self._latest_scan_pose)
 
     def _publish_control_result(self, result, action, path_xy, observation, now):
         """Keep the state and grid on the device; publish what was read back."""
@@ -1483,9 +1324,7 @@ class MPPI(Node):
         self._send_drive_command(drive_msg)
 
     def _send_drive_command(self, msg):
-        publish_stamp = (self.get_clock().now()
-                         if self.config.steering_delay_steps or self.config.STEERING_OBSERVER_ENABLED
-                         else None)
+        publish_stamp = self.get_clock().now() if self.config.steering_delay_steps else None
         self.drive_publisher.publish(msg)
         self._last_drive_command = np.array([msg.drive.steering_angle, msg.drive.speed])
         if publish_stamp is not None:
