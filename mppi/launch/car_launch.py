@@ -47,6 +47,11 @@ RECORDED_TOPICS = [
     '/mppi/occupancy_grid',
     *(f'/mppi/metrics/{name}' for name in METRICS),
     '/rosout',
+    '/commands/motor/speed',
+    '/commands/motor/duty_cycle',
+    '/commands/motor/current',
+    '/commands/motor/brake',
+    '/commands/servo/position'
 ]
 
 
@@ -116,7 +121,7 @@ def launch_controller(context):
         output='screen',
         prefix=interpreter_prefix(context),
         # Jetson CPU and GPU share memory: allocate on demand instead of 75% upfront.
-        additional_env={'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'},
+        additional_env={'JAX_COMPILATION_CACHE_DIR': os.path.expanduser('~/.cache/jax'), 'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'},
         parameters=[LaunchConfiguration('config_file'), command_line_overrides(context)],
     )
     if LaunchConfiguration('record').perform(context).lower() != 'true':
