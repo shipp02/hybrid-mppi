@@ -633,8 +633,11 @@ def calc_waypoint_yaw(x, y):
     return np.append(yaw, yaw[0]) if repeated_endpoint else yaw
 
 
-def decode_raceline_request(data, rows, cols):
+def decode_raceline_request(data, rows, cols, fmt=''):
     """Validate and reshape a row-major UpdateRaceline payload into (N, 3|4) waypoints."""
+    fmt = str(fmt or '').strip().lower()
+    if fmt not in ('', 'mppi'):
+        raise ValueError(f"Unsupported raceline format {fmt!r}; expected 'mppi'")
     rows = int(rows)
     cols = int(cols)
     if rows < 2:
@@ -647,19 +650,42 @@ def decode_raceline_request(data, rows, cols):
     return arr.reshape((rows, cols))
 
 
-def build_course_from_waypoints(raw_waypoints, speed_scale, max_speed, device=None):
-    """Validate waypoints, scale/cap speeds, and build the device-resident Course."""
-    if not 0.0 < speed_scale <= 2.0:
+def load_raceline_csv(waypoint_path):
+    """Load and validate an x,y,yaw,speed_ratio CSV file."""
+    with open(waypoint_path, encoding='utf-8') as waypoint_file:
+        header = waypoint_file.readline().strip().replace(' ', '').lower()
+    if header != 'x,y,yaw,speed_ratio':
+        raise ValueError(
+            'Waypoint CSV header must be x,y,yaw,speed_ratio; convert legacy m/s CSVs first')
+    raw_waypoints = np.loadtxt(waypoint_path, delimiter=',', skiprows=1, ndmin=2)
+    if raw_waypoints.shape[1] != 4 or len(raw_waypoints) < 2:
+        raise ValueError('Waypoint CSV must contain at least two x,y,yaw,speed_ratio rows')
+    return raw_waypoints
+
+
+def raceline_speeds(xy, ratios, cfg, speed_scale, v_min, v_max):
+    """Map [0, 1] speed_ratio values through [v_min, v_max], scale/cap, and lower to feasible speeds."""
+    if not np.isfinite(speed_scale) or not 0.0 < speed_scale <= 2.0:
         raise ValueError(f'speed_scale must lie in (0, 2], got {speed_scale}')
+    if not np.isfinite(v_min) or not np.isfinite(v_max) or not 0.0 <= v_min < v_max:
+        raise ValueError('raceline_v_min and raceline_v_max must be finite, with 0 <= min < max')
+    if np.any((ratios < 0.0) | (ratios > 1.0)):
+        raise ValueError(
+            'Waypoint speed_ratio values must lie in [0, 1]; convert legacy m/s waypoints first')
+    base_speeds = v_min + ratios * (v_max - v_min)
+    wanted = np.minimum(base_speeds * speed_scale, cfg.MAX_SPEED)
+    return feasible_speeds(xy, wanted, cfg)
+
+
+def build_course_from_waypoints(raw_waypoints, cfg, speed_scale, v_min, v_max, device=None):
+    """Validate speed-ratio waypoints, lower speeds to feasible limits, and build the Course."""
     arr = np.asarray(raw_waypoints, dtype=np.float64)
     if arr.ndim != 2 or arr.shape[1] not in (3, 4):
-        raise ValueError('Waypoint array must contain x,y,vel or x,y,theta,vel')
+        raise ValueError('Waypoint array must contain x,y,speed_ratio or x,y,yaw,speed_ratio')
     if len(arr) < 2 or not np.isfinite(arr).all():
         raise ValueError('Waypoints must contain at least 2 finite rows')
-    if np.any(arr[:, -1] < 0.0):
-        raise ValueError('Waypoint speeds must be non-negative')
+    speeds = raceline_speeds(arr[:, :2], arr[:, -1], cfg, speed_scale, v_min, v_max)
     yaw = calc_waypoint_yaw(arr[:, 0], arr[:, 1])
-    speeds = np.minimum(arr[:, -1] * speed_scale, max_speed)
     waypoints = np.column_stack((arr[:, :2], yaw, speeds))
     course = make_course(waypoints)
     if device is not None:
@@ -914,6 +940,13 @@ class MPPI(Node):
         self._last_control_start = None
         self._stats_window_start = None
 
+    def _raceline_speed_bounds(self):
+        """Return configured (v_min, v_max) speed bounds for speed_ratio mapping."""
+        return (
+            float(self.get_parameter('raceline_v_min').value),
+            float(self.get_parameter('raceline_v_max').value),
+        )
+
     def _load_initial_course(self, track):
         """Load the configured track CSV and upload its spline to the device."""
         waypoint_path = os.path.join(
@@ -921,14 +954,17 @@ class MPPI(Node):
             'waypoints',
             track if track.endswith('.csv') else track + '.csv',
         )
-        raw_waypoints = np.loadtxt(waypoint_path, delimiter=',', skiprows=1, ndmin=2)
+        raw_waypoints = load_raceline_csv(waypoint_path)
         speed_scale = float(self.get_parameter('speed_scale').value)
-        # speed_scale multiplies the waypoint speeds; max_speed then caps them. (The reference
-        # must not outrun the car, or the x/y targets run ahead and cut corners.)
+        v_min, v_max = self._raceline_speed_bounds()
+        # speed_scale multiplies the waypoint speeds, max_speed caps them, and feasible_speeds
+        # lowers them to what the grip, the brakes and the motor allow. (The reference must not
+        # outrun the car, or the x/y targets run ahead and cut corners.)
         self.waypoints, self.course = build_course_from_waypoints(
-            raw_waypoints, speed_scale, self.config.MAX_SPEED, self.device)
+            raw_waypoints, self.config, speed_scale, v_min, v_max, self.device)
         self.get_logger().info(
-            f'Waypoint speeds x {speed_scale:g}, capped at {self.config.MAX_SPEED:g}: '
+            f'Waypoint speeds [{v_min:g}..{v_max:g}] x {speed_scale:g}, capped at '
+            f'{self.config.MAX_SPEED:g}, drivable: '
             f'{self.waypoints[:, 3].min():.2f} .. {self.waypoints[:, 3].max():.2f} m/s')
 
     def _declare_live_raceline_service(self):
@@ -988,11 +1024,13 @@ class MPPI(Node):
             response.message = reason
             return response
         try:
-            raw = decode_raceline_request(request.data, request.rows, request.cols)
+            raw = decode_raceline_request(
+                request.data, request.rows, request.cols, request.format)
             speed_scale = (float(self.get_parameter('speed_scale').value)
                            if self._live_apply_speed_scale else 1.0)
+            v_min, v_max = self._raceline_speed_bounds()
             new_waypoints, new_course = build_course_from_waypoints(
-                raw, speed_scale, self.config.MAX_SPEED, self.device)
+                raw, self.config, speed_scale, v_min, v_max, self.device)
         except ValueError as exc:
             self.get_logger().warning(f'Invalid live raceline update: {exc}')
             response.success = False

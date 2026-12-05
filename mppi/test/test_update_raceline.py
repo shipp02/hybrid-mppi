@@ -1,5 +1,7 @@
 """Live raceline decoding, course building, and stationary checks without mocks or ROS."""
+from dataclasses import replace
 import sys
+import tempfile
 import types
 import unittest
 from pathlib import Path
@@ -12,27 +14,28 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from test_control_step import controller  # noqa: E402
 
 
-def circle_waypoints(n=60, radius=4.0, speed=2.0):
+def circle_waypoints(n=60, radius=4.0, ratio=0.5):
     theta = np.linspace(0.0, 2.0 * np.pi, n, endpoint=False)
     return np.column_stack((
         radius * np.cos(theta),
         radius * np.sin(theta),
         theta + np.pi / 2.0,
-        np.full(n, speed),
+        np.full(n, ratio),
     ))
 
 
 class DecodeRacelineRequestTest(unittest.TestCase):
     def test_decodes_three_and_four_column_row_major_arrays(self):
         four_col = circle_waypoints(n=8)
-        decoded_4 = controller.decode_raceline_request(four_col.ravel().tolist(), 8, 4)
+        decoded_4 = controller.decode_raceline_request(
+            four_col.ravel().tolist(), 8, 4, fmt='mppi')
         np.testing.assert_allclose(decoded_4, four_col)
 
         three_col = four_col[:, [0, 1, 3]]
         decoded_3 = controller.decode_raceline_request(three_col.ravel().tolist(), 8, 3)
         np.testing.assert_allclose(decoded_3, three_col)
 
-    def test_rejects_bad_dimensions_or_length(self):
+    def test_rejects_bad_dimensions_length_or_format(self):
         valid = circle_waypoints(n=6)
         with self.assertRaises(ValueError):
             controller.decode_raceline_request(valid[:1].ravel(), 1, 4)
@@ -42,47 +45,92 @@ class DecodeRacelineRequestTest(unittest.TestCase):
             controller.decode_raceline_request(np.zeros(54), 6, 9)
         with self.assertRaises(ValueError):
             controller.decode_raceline_request(valid.ravel()[:-1], 6, 4)
+        with self.assertRaises(ValueError):
+            controller.decode_raceline_request(valid.ravel(), 6, 4, fmt='pure_pursuit')
+
+
+class LoadRacelineCsvTest(unittest.TestCase):
+    def test_loads_speed_ratio_csv_and_rejects_legacy_headers(self):
+        raceline = Path(__file__).resolve().parents[1] / 'waypoints' / 'houston2_raceline.csv'
+        raw = controller.load_raceline_csv(str(raceline))
+        self.assertEqual(raw.shape[1], 4)
+        self.assertGreater(len(raw), 10)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            legacy = Path(tmpdir) / 'legacy.csv'
+            legacy.write_text('x,y,yaw,v\n0,0,0,2.0\n1,0,0,2.0\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                controller.load_raceline_csv(str(legacy))
+
+            short = Path(tmpdir) / 'short.csv'
+            short.write_text('x,y,yaw,speed_ratio\n0,0,0,0.5\n', encoding='utf-8')
+            with self.assertRaises(ValueError):
+                controller.load_raceline_csv(str(short))
 
 
 class BuildCourseFromWaypointsTest(unittest.TestCase):
-    def test_builds_course_with_scaled_and_capped_speeds(self):
-        raw = circle_waypoints(n=40, speed=3.0)
-        waypoints, course = controller.build_course_from_waypoints(raw[:, [0, 1, 3]], 0.8, 2.0)
-        self.assertEqual(waypoints.shape, (40, 4))
-        self.assertEqual(course.spline.coeffs.shape[0], 40)
-        np.testing.assert_allclose(waypoints[:, 3], 2.0)
+    def test_maps_speed_ratios_scales_caps_and_applies_feasible_speeds(self):
+        cfg = replace(controller.MPPIConfig(), MAX_SPEED=5.0, MAX_LAT_ACCEL=4.0,
+                      GRIP_MARGIN=0.85, STEERING_DELAY_S=0.0)
+        # Large radius (20 m) keeps lateral acceleration well below grip limit.
+        gentle = circle_waypoints(n=80, radius=20.0, ratio=0.5)
+        waypoints, course = controller.build_course_from_waypoints(
+            gentle[:, [0, 1, 3]], cfg, speed_scale=1.0, v_min=1.5, v_max=5.5)
+        self.assertEqual(waypoints.shape, (80, 4))
+        self.assertEqual(course.spline.coeffs.shape[0], 80)
+        np.testing.assert_allclose(waypoints[:, 3], 3.5, rtol=1e-5)
 
-        waypoints_unclamped, _ = controller.build_course_from_waypoints(raw, 0.5, 2.0)
-        np.testing.assert_allclose(waypoints_unclamped[:, 3], 1.5)
+        capped, _ = controller.build_course_from_waypoints(
+            gentle, cfg, speed_scale=1.5, v_min=1.5, v_max=6.0)
+        np.testing.assert_allclose(capped[:, 3], 5.0, rtol=1e-5)
+
+        # Tight radius (2 m) lowers speeds below wanted (6.0 m/s) to grip limit.
+        tight = circle_waypoints(n=80, radius=2.0, ratio=1.0)
+        drivable, _ = controller.build_course_from_waypoints(
+            tight, replace(cfg, MAX_SPEED=7.0), speed_scale=1.0, v_min=1.5, v_max=6.0)
+        expected_grip = np.sqrt(0.85 * 4.0 * 2.0)
+        np.testing.assert_allclose(drivable[:, 3], expected_grip, rtol=0.03)
 
     def test_repeated_endpoint_closes_once(self):
-        raw = circle_waypoints(n=40, speed=2.0)
+        cfg = controller.MPPIConfig()
+        raw = circle_waypoints(n=60, radius=10.0, ratio=0.5)
         closed = np.vstack((raw, raw[:1]))
-        waypoints, course = controller.build_course_from_waypoints(closed, 1.0, 3.0)
-        self.assertEqual(len(waypoints), 41)
-        self.assertEqual(course.spline.coeffs.shape[0], 40)
+        waypoints, course = controller.build_course_from_waypoints(
+            closed, cfg, speed_scale=1.0, v_min=1.5, v_max=6.0)
+        self.assertEqual(len(waypoints), 61)
+        self.assertEqual(course.spline.coeffs.shape[0], 60)
 
-    def test_rejects_invalid_waypoints_or_speed_scale(self):
-        raw = circle_waypoints(n=20)
+    def test_rejects_invalid_waypoints_bounds_or_ratios(self):
+        cfg = controller.MPPIConfig()
+        raw = circle_waypoints(n=20, ratio=0.5)
         with self.assertRaises(ValueError):
-            controller.build_course_from_waypoints(raw, 0.0, 2.0)
+            controller.build_course_from_waypoints(raw, cfg, 0.0, 1.5, 6.0)
         with self.assertRaises(ValueError):
-            controller.build_course_from_waypoints(raw, 2.5, 2.0)
+            controller.build_course_from_waypoints(raw, cfg, 2.5, 1.5, 6.0)
+        with self.assertRaises(ValueError):
+            controller.build_course_from_waypoints(raw, cfg, 1.0, -0.5, 6.0)
+        with self.assertRaises(ValueError):
+            controller.build_course_from_waypoints(raw, cfg, 1.0, 6.0, 6.0)
 
         nan_raw = raw.copy()
         nan_raw[3, 1] = np.nan
         with self.assertRaises(ValueError):
-            controller.build_course_from_waypoints(nan_raw, 1.0, 2.0)
+            controller.build_course_from_waypoints(nan_raw, cfg, 1.0, 1.5, 6.0)
 
-        neg_speed = raw.copy()
-        neg_speed[0, 3] = -0.1
+        neg_ratio = raw.copy()
+        neg_ratio[0, 3] = -0.1
         with self.assertRaises(ValueError):
-            controller.build_course_from_waypoints(neg_speed, 1.0, 2.0)
+            controller.build_course_from_waypoints(neg_ratio, cfg, 1.0, 1.5, 6.0)
+
+        mps_like = raw.copy()
+        mps_like[0, 3] = 2.5
+        with self.assertRaises(ValueError):
+            controller.build_course_from_waypoints(mps_like, cfg, 1.0, 1.5, 6.0)
 
         dup = raw.copy()
         dup[5, :2] = dup[4, :2]
         with self.assertRaises(ValueError):
-            controller.build_course_from_waypoints(dup, 1.0, 2.0)
+            controller.build_course_from_waypoints(dup, cfg, 1.0, 1.5, 6.0)
 
 
 class CheckStationaryTest(unittest.TestCase):
@@ -150,8 +198,9 @@ class LiveCourseSwapControlStepTest(unittest.TestCase):
 
         for count, radius in ((60, 4.0), (60, 4.5), (80, 5.0)):
             with self.subTest(count=count, radius=radius):
-                raw = circle_waypoints(n=count, radius=radius, speed=2.0)
-                _, course = controller.build_course_from_waypoints(raw, 1.0, cfg.MAX_SPEED)
+                raw = circle_waypoints(n=count, radius=radius, ratio=0.5)
+                _, course = controller.build_course_from_waypoints(
+                    raw, cfg, 1.0, 1.5, 6.0)
                 result, readback = controller.packed_control_step(
                     state, packed, course, grid, cfg, export_path=True)
                 action, _, path_xy = controller.unpack_readback(readback)
