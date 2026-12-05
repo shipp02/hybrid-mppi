@@ -51,7 +51,7 @@ mppi_node:
     publish_corridor: true         # clearance balls, /mppi/corridor, 2 Hz
     publish_occupancy_grid: true   # local obstacle grid, /mppi/occupancy_grid
     publish_top_paths: false       # 50 best samples + costs, /mppi/top_paths
-    profile_control_stages: true   # logs Async corridor + MPC stage timings
+    profile_control_stages: false  # logs Async corridor + MPC stage timings
     path_frame: map
 
     # Map classification markers (visualization only; no effect on collision costs)
