@@ -25,6 +25,7 @@ install(PROGRAMS
   scripts/controller_config.py
   scripts/selected_path_publisher.py
   scripts/occupancy_grid.py
+  scripts/opponent_tracker.py
   scripts/utils.py
   scripts/quintic_spline.py
   DESTINATION lib/${PROJECT_NAME}

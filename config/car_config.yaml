@@ -55,6 +55,17 @@ mppi_node:
     clearance_weight: 10.0
     stop_margin: 0.3           # brake to stop this far before an obstacle on the plan [m]
 
+    # ------------------------------------------------------------ opponent car
+    # The LiDAR sees of the other car only the 12 x 12 cm target at its rear axle. With
+    # this on, a small target that drives along the route is followed
+    # (mppi/scripts/opponent_tracker.py) and the rollouts keep clear of the whole body
+    # where it will be; false = every scan hit is a standing obstacle, as before.
+    # Anything that stands still is handled the same either way.
+    opponent_avoidance: true
+    opponent_front: 0.45       # its body ahead of the target [m]
+    opponent_rear: 0.12        # behind it
+    opponent_half_width: 0.15
+
     # ------------------------------------------------------------ vehicle (car_lab calib, 2026-11-29)
     wb: 0.333
     # The fusion pose is at the LiDAR, this far ahead of the rear axle [m]. Without it the

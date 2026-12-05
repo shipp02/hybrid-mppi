@@ -58,6 +58,14 @@ class MPPIConfig:
     # steering costs more at speed, so the slow samples won the average.
     PROGRESS_WEIGHT: float = 0.0
     STEERING_DELAY_S: float = 0.0  # from pose stamp to the wheels turning [s]
+    # Opponent car. The LiDAR sees of it only a small target at its rear axle
+    # (opponent_tracker.py finds and follows it). The rollouts keep clear of its whole
+    # body, placed where it will be at each step: it keeps its speed and its offset from
+    # the route. The body around the target [m]:
+    OPPONENT_AVOIDANCE: bool = False
+    OPPONENT_FRONT: float = 0.45  # ahead of its rear axle
+    OPPONENT_REAR: float = 0.12  # behind it
+    OPPONENT_HALF_WIDTH: float = 0.15
     MIN_STEER: float = -0.35  # [rad]
     MAX_STEER: float = 0.35  # [rad]
     MIN_ACCEL: float = -2.5  # [m/s^2]
@@ -90,6 +98,9 @@ class MPPIConfig:
             raise ValueError('stop_margin must be finite and nonnegative')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
+        for name in ('OPPONENT_FRONT', 'OPPONENT_REAR', 'OPPONENT_HALF_WIDTH'):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
+                raise ValueError(f'{name.lower()} must be finite and positive')
         if not math.isfinite(self.REAR_AXLE_TO_POSE) or self.REAR_AXLE_TO_POSE < 0:
             raise ValueError('rear_axle_to_pose must be finite and nonnegative')
         if not math.isfinite(self.PROGRESS_WEIGHT) or self.PROGRESS_WEIGHT < 0:

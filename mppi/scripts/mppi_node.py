@@ -26,6 +26,7 @@ from visualization_msgs.msg import Marker
 
 from controller_config import MPPIConfig
 import occupancy_grid as og
+from opponent_tracker import OpponentTracker
 from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, project_onto_spline,
                             sample_quintic_reference)
 from selected_path_publisher import PathPublisherProcess, PUBLISH_PERIOD
@@ -138,6 +139,81 @@ def trajectory_to_grid_frame(trajectory, grid, cfg):
                                    grid.pose[0], grid.pose[1], grid.pose[2])
 
 
+# ---------------------------------------------------------------- obstacles
+
+class Opponent(NamedTuple):
+    """The other car over the horizon (see predict_opponent); poses are [x, y, yaw] of
+    its rear axle at rollout steps 1..H."""
+    poses: jax.Array            # (H, 3) if it keeps its speed
+    speed: jax.Array            # along the route, now [m/s]
+    braking_poses: jax.Array    # (H, 3) if it brakes as hard as this car can, from now
+    braking_travel: jax.Array   # (H,) how far it has then driven [m]
+
+
+FAR_AWAY = 1e6   # [m] where an opponent that is not tracked is placed
+
+
+def predict_opponent(observed, course, cfg):
+    """The opponent at each rollout step, from observed [x, y, speed, tracked] now.
+
+    It is taken to stay at its offset from the route and to head along the route: the
+    LiDAR sees only a small target, so there is no heading to measure. Along the
+    route it either keeps its speed (what the rollouts plan around) or brakes as hard
+    as this car can (what the car must always be able to stop behind). Not tracked:
+    placed FAR_AWAY, where it never counts.
+    """
+    s0 = project_onto_spline(course.spline, observed[:2])
+    on_route, yaw0 = evaluate_pose(course.spline, s0)
+    offset = (-jnp.sin(yaw0) * (observed[0] - on_route[0])
+              + jnp.cos(yaw0) * (observed[1] - on_route[1]))
+
+    def poses_after(travel):
+        position, yaw = evaluate_pose(course.spline, s0 + travel)
+        position = position + offset * jnp.stack((-jnp.sin(yaw), jnp.cos(yaw)), axis=1)
+        return jnp.where(observed[3] > 0.5, jnp.column_stack((position, yaw)), FAR_AWAY)
+
+    speed = observed[2]
+    time = cfg.DT * jnp.arange(1, cfg.H + 1)
+    braking_time = jnp.minimum(time, speed / -cfg.MIN_ACCEL)
+    braking_travel = speed * braking_time + 0.5 * cfg.MIN_ACCEL * braking_time ** 2
+    return Opponent(poses_after(speed * time), speed, poses_after(braking_travel), braking_travel)
+
+
+def distance_to_body(points, poses, cfg):
+    """Distance from each point (H, 2) to the opponent's body at the same step; 0 inside."""
+    dx, dy = points[:, 0] - poses[:, 0], points[:, 1] - poses[:, 1]
+    c, s = jnp.cos(poses[:, 2]), jnp.sin(poses[:, 2])
+    ahead, left = c * dx + s * dy, -s * dx + c * dy
+    beyond_ends = jnp.maximum(jnp.maximum(ahead - cfg.OPPONENT_FRONT, -cfg.OPPONENT_REAR - ahead), 0.0)
+    beside = jnp.maximum(jnp.abs(left) - cfg.OPPONENT_HALF_WIDTH, 0.0)
+    return jnp.hypot(beyond_ends, beside)
+
+
+def distance_to_opponent(states, poses, cfg):
+    """Distance from the car to the opponent's body at each step (H,).
+
+    The car is checked at its pose point, like scan hits, and at its rear axle: with
+    the pose point alone its tail could cut in on the opponent's nose after passing.
+    """
+    return jnp.minimum(
+        distance_to_body(pose_ahead(states, cfg.REAR_AXLE_TO_POSE)[:, :2], poses, cfg),
+        distance_to_body(states[:, :2], poses, cfg))
+
+
+def clearance_along(states, grid, cfg, opponent_poses=None):
+    """Distance to the nearest obstacle at each rollout state (H,), capped at the
+    grid's distance_cap: scan hits and, when given, the opponent's body at the same steps."""
+    clearance = grid.clearance(trajectory_to_grid_frame(states, grid, cfg))
+    if opponent_poses is None:
+        return clearance
+    return jnp.minimum(clearance, distance_to_opponent(states, opponent_poses, cfg))
+
+
+def expected_poses(opponent):
+    """Where the rollouts take the opponent to be: it keeps its speed. None without one."""
+    return None if opponent is None else opponent.poses
+
+
 # ---------------------------------------------------------------- cost
 
 def speed_error_squared(speed, wanted, grip_speed):
@@ -164,11 +240,12 @@ def steering_grip_speed(delta, cfg):
     return jnp.sqrt(a_lat * cfg.WB / jnp.maximum(jnp.abs(jnp.tan(delta)) - lost_to_understeer, 1e-3))
 
 
-def cost_components(X, U, ref, cfg, grid, route=None):
+def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
     """Per-step cost terms of one rollout X (H+1, NX) against the reference.
 
     route (race mode, see route_ahead): errors to the nearest route point instead of
     the time-indexed reference, and the speed target is as fast as the grip allows.
+    opponent (see predict_opponent): its body counts as an obstacle like a scan hit.
     """
     q_lateral, q_yaw, q_speed = cfg.Q
     grip_speed = steering_grip_speed(U[:, 1], cfg)
@@ -191,13 +268,12 @@ def cost_components(X, U, ref, cfg, grid, route=None):
 
     # Obstacles: a penalty for each step inside an inflated zone, larger near the car
     # and deeper inside the zone (so samples that leave the zone sooner are preferred).
-    grid_traj = trajectory_to_grid_frame(X[1:], grid, cfg)
     local_traj = trajectory_to_car_frame(X[1:], X[0, 0], X[0, 1], X[0, 2])
     local_xy = jnp.concatenate((jnp.zeros((1, 2)), local_traj[:, :2]), axis=0)
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(local_xy, axis=0), axis=1))
-    clearance = grid.clearance(grid_traj)
+    clearance = clearance_along(X[1:], grid, cfg, expected_poses(opponent))
     depth = jnp.maximum(grid.spec.inflation_radius - clearance, 0.0)
-    blocked = ~grid.is_free(grid_traj)
+    blocked = clearance < grid.spec.inflation_radius
     obstacle = cfg.OBSTACLE_WEIGHT * jnp.where(blocked, 10.0 / (1.0 + path_dist) * (1.0 + 20.0 * depth), 0.0)
     # Soft push away from anything closer than distance_cap.
     spec = grid.spec
@@ -278,38 +354,60 @@ def mppi_weights(S, cfg, mask=None):
 DEPTH_TOLERANCE = 0.02  # [m] depths this close count as equal (the grid has 5 cm cells)
 
 
-def plan_depth(U, x0, cfg, grid, steering_prefix=None):
+def plan_depth(U, x0, cfg, grid, steering_prefix=None, opponent=None):
     """How deep the rollout of U goes into an inflated obstacle zone [m]; 0 if it stays clear."""
     nominal = simulate(x0, U, cfg, steering_prefix)
-    clearance = grid.clearance(trajectory_to_grid_frame(nominal[1:], grid, cfg))
+    clearance = clearance_along(nominal[1:], grid, cfg, expected_poses(opponent))
     return jnp.max(jnp.maximum(grid.spec.inflation_radius - clearance, 0.0))
 
 
-def plan_collides(U, x0, cfg, grid, steering_prefix=None):
+def plan_collides(U, x0, cfg, grid, steering_prefix=None, opponent=None):
     """Whether the rollout of U enters an inflated obstacle zone."""
-    return plan_depth(U, x0, cfg, grid, steering_prefix) > 0
+    return plan_depth(U, x0, cfg, grid, steering_prefix, opponent) > 0
 
 
-def brake_before_collision(U, x0, cfg, grid, steering_prefix=None):
+CONTACT = 0.16   # [m] half the car width: an obstacle this close to the path is touched
+
+
+def touched_obstacle_motion(nominal, step, grid, cfg, opponent):
+    """(speed along the plan now, distance driven until `step`) of the obstacle the
+    plan touches at `step`: the opponent's if only it is touched there, 0 for a scan hit."""
+    if opponent is None:
+        return 0.0, 0.0
+    state = nominal[1:][step][None]
+    scan_hit = clearance_along(state, grid, cfg)[0] < CONTACT
+    along = opponent.speed * jnp.cos(opponent.braking_poses[step, 2] - state[0, 2])
+    return (jnp.where(scan_hit, 0.0, jnp.maximum(along, 0.0)),
+            jnp.where(scan_hit, 0.0, opponent.braking_travel[step]))
+
+
+def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, opponent=None):
     """Limit the speed when the plan runs into an obstacle ahead.
 
-    Contact means the plan's path comes closer than half the car width (0.16 m) to
+    Contact means the plan's path comes closer than half the car width (CONTACT) to
     an obstacle; the inflated margin alone never limits. Steps already in contact
     at the start of the plan are skipped, so driving along a close wall keeps its
     speed. The limit is the speed that can still stop STOP_MARGIN before contact,
     after the distance driven while the command takes effect (the same delay as the
     steering). A plan that steers away from the obstacle is not limited.
+
+    The opponent is taken to brake as hard as this car can, from now: the car keeps
+    the gap in which it can then still stop behind it. The gap is the path to the
+    contact less what the opponent drives until then, and the limit allows for the
+    speed the opponent has (a standing obstacle: the same rule with speed 0).
     """
     nominal = simulate(x0, U, cfg, steering_prefix)
     local = trajectory_to_car_frame(nominal[1:], x0[0], x0[1], x0[2])
-    grid_traj = trajectory_to_grid_frame(nominal[1:], grid, cfg)
-    touching = grid.clearance(grid_traj) < 0.16
+    braking_poses = None if opponent is None else opponent.braking_poses
+    touching = clearance_along(nominal[1:], grid, cfg, braking_poses) < CONTACT
     ahead = touching & (jnp.cumsum(~touching) > 0)     # after the first step out of contact
     xy = jnp.concatenate((jnp.zeros((1, 2)), local[:, :2]), axis=0)
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(xy, axis=0), axis=1))
+    contact = jnp.argmax(ahead)
+    obstacle_speed, obstacle_travel = touched_obstacle_motion(nominal, contact, grid, cfg, opponent)
     reaction = x0[3] * cfg.STEERING_DELAY_S
-    room = jnp.maximum(path_dist[jnp.argmax(ahead)] - cfg.STOP_MARGIN - reaction, 0.0)
-    speed_limit = jnp.sqrt(2.0 * -cfg.MIN_ACCEL * room)
+    room = jnp.maximum(path_dist[contact] - obstacle_travel - cfg.STOP_MARGIN - reaction, 0.0)
+    speed_limit = jnp.sqrt(obstacle_speed ** 2 + 2.0 * -cfg.MIN_ACCEL * room)
     accel = jnp.clip((speed_limit - x0[3]) / cfg.DT, cfg.MIN_ACCEL, cfg.MAX_ACCEL)
     braked = U.at[:, 0].set(jnp.minimum(U[:, 0], accel))
     return jnp.where(jnp.any(ahead), braked, U)
@@ -324,7 +422,7 @@ def reference_side(X, ref):
 
 
 def pass_on_one_side(U, weights, samples, X, S, costs, depths, ref, x0, cfg, grid,
-                     steering_prefix=None):
+                     steering_prefix=None, opponent=None):
     """Keep the weighted mean unless it goes deeper into an obstacle zone than needed.
 
     depths[k] is how deep sample k goes into an inflated zone (0: it stays clear).
@@ -343,9 +441,10 @@ def pass_on_one_side(U, weights, samples, X, S, costs, depths, ref, x0, cfg, gri
     one_side = least & (side == side[best])
     side_weights = mppi_weights(S, cfg, one_side)
     side_mean = jnp.sum(side_weights[:, :, None] * samples, axis=0)
-    side_depth = plan_depth(side_mean, x0, cfg, grid, steering_prefix)
+    side_depth = plan_depth(side_mean, x0, cfg, grid, steering_prefix, opponent)
     side_mean = jnp.where(side_depth > depths[best] + DEPTH_TOLERANCE, samples[best], side_mean)
-    use_side = plan_depth(U, x0, cfg, grid, steering_prefix) > jnp.min(depths) + DEPTH_TOLERANCE
+    use_side = (plan_depth(U, x0, cfg, grid, steering_prefix, opponent)
+                > jnp.min(depths) + DEPTH_TOLERANCE)
     outputs = (jnp.where(use_side, side_mean, U), jnp.where(use_side, side_weights, weights))
     return (*outputs, use_side)
 
@@ -372,7 +471,7 @@ class MPPIUpdate(NamedTuple):
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False, route=None):
+                export_top_paths=False, route=None, opponent=None):
     """Sample around U, roll out, weight by cost-to-go, average.
 
     The average is over the samples around the current plan only. If it runs into an
@@ -380,16 +479,16 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
     """
     samples = sample_controls(key, U, U_std, cfg)
     X = rollout(x0, samples, cfg, steering_prefix)
-    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
-        X, samples, ref, cfg, grid, route)
+    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None, None))(
+        X, samples, ref, cfg, grid, route, opponent)
     C = total_cost(parts)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
     weights = mppi_weights(S, cfg, jnp.arange(cfg.T) >= explore_count(cfg))
     U_new = jnp.sum(weights[:, :, None] * samples, axis=0)
     U_new, weights, one_side = pass_on_one_side(
         U_new, weights, samples, X, S, C, jnp.max(parts['depth'], axis=1), ref, x0, cfg, grid,
-        steering_prefix)
-    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix)
+        steering_prefix, opponent)
+    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix, opponent)
 
     std = U_std
     if cfg.COV_UPDATE:
@@ -417,6 +516,7 @@ class ControlObservation(NamedTuple):
     reset: jax.Array
     steering_prefix: jax.Array | None = None
     scan_pose: jax.Array | None = None  # pose the scan was taken at; default x0
+    opponent: jax.Array | None = None   # [x, y, speed, tracked] of the other car's rear axle now
 
 
 class ControlResult(NamedTuple):
@@ -559,9 +659,11 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
     reference = build_reference(x0, course, cfg)
     key, sample_key = jax.random.split(state.key)
     route = route_ahead(x0, course, cfg) if cfg.RACE_MODE else None
+    opponent = (None if observation.opponent is None
+                else predict_opponent(observation.opponent, course, cfg))
     update = mppi_update(sample_key, state.U, state.U_std, x0, reference, cfg, grid,
                          steering_prefix=observation.steering_prefix,
-                         export_top_paths=export_top_paths, route=route)
+                         export_top_paths=export_top_paths, route=route, opponent=opponent)
     path_xy = None
     if export_path:
         path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]
@@ -575,17 +677,21 @@ def pack_observation(observation):
     """Host side: the observation as one float32 vector (see packed_control_step)."""
     scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
     prefix = () if observation.steering_prefix is None else observation.steering_prefix
+    opponent = () if observation.opponent is None else observation.opponent
     return np.concatenate((observation.x0, (observation.elapsed, observation.reset), prefix,
-                           scan_pose, observation.ranges)).astype(np.float32)
+                           scan_pose, opponent, observation.ranges)).astype(np.float32)
 
 
 def unpack_observation(packed, cfg):
     """Device side: the ControlObservation of a packed vector."""
     flags, prefix = cfg.NX, cfg.NX + 2
     scan_pose = prefix + cfg.steering_delay_steps
+    opponent = scan_pose + 3
+    ranges = opponent + (4 if cfg.OPPONENT_AVOIDANCE else 0)
     return ControlObservation(
-        packed[:cfg.NX], packed[scan_pose + 3:], packed[flags], packed[flags + 1] > 0.5,
-        packed[prefix:scan_pose] if cfg.steering_delay_steps else None, packed[scan_pose:scan_pose + 3])
+        packed[:cfg.NX], packed[ranges:], packed[flags], packed[flags + 1] > 0.5,
+        packed[prefix:scan_pose] if cfg.steering_delay_steps else None, packed[scan_pose:opponent],
+        packed[opponent:ranges] if cfg.OPPONENT_AVOIDANCE else None)
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
@@ -682,6 +788,10 @@ def route_speed_at(waypoints, x, y):
     """Target speed of the waypoint nearest to (x, y); waypoints are [x, y, yaw, v]."""
     nearest = np.argmin((waypoints[:, 0] - x) ** 2 + (waypoints[:, 1] - y) ** 2)
     return float(waypoints[nearest, 3])
+
+
+def stamp_seconds(stamp):
+    return stamp.sec + stamp.nanosec * 1e-9
 
 
 def stamp_age_ms(now_ns, stamp):
@@ -874,6 +984,12 @@ class MPPI(Node):
             self.waypoints[:, :2], yaw, self.waypoints[:, 3],
         ))), self.device)
 
+        # The other car, found in the scans and followed along the route (opponent_tracker.py).
+        self._opponent_tracker = (OpponentTracker(self.waypoints[:, :2])
+                                  if self.config.OPPONENT_AVOIDANCE else None)
+        self._opponent_publisher = (self.create_publisher(Marker, '/mppi/opponent', 1)
+                                    if self.config.OPPONENT_AVOIDANCE else None)
+
         self.declare_parameter('publish_top_paths', False)
         self.publish_top_paths_enabled = self.get_parameter('publish_top_paths').value
         self.last_debug_export = None
@@ -971,6 +1087,7 @@ class MPPI(Node):
             steering_prefix=(np.zeros(self.config.steering_delay_steps, dtype=np.float32)
                              if self.config.steering_delay_steps else None),
             scan_pose=np.zeros(3, dtype=np.float32),
+            opponent=(np.zeros(4, dtype=np.float32) if self.config.OPPONENT_AVOIDANCE else None),
         )
         result = packed_control_step(
             self.control_state, pack_observation(observation), self.course, self.grid,
@@ -997,7 +1114,7 @@ class MPPI(Node):
             return
         # The grid is built at the pose the scan arrived at, not at the later control tick.
         self._latest_scan_pose = self._latest_odom[:3].astype(np.float32)
-        ranges = np.asarray(msg.ranges, dtype=np.float32).copy()
+        ranges = self._without_opponent(np.asarray(msg.ranges, dtype=np.float32).copy(), msg)
         self._latest_scan = (
             ranges,
             float(msg.angle_min),
@@ -1007,6 +1124,48 @@ class MPPI(Node):
             msg.header.frame_id,
             msg.header.stamp,
         )
+
+    def _without_opponent(self, ranges, scan):
+        """Follow the other car in this scan; its target is taken out of the ranges, so
+        the obstacle grid does not hold a moving car where it was."""
+        if self._opponent_tracker is None:
+            return ranges
+        x, y, yaw = (float(value) for value in self._latest_scan_pose)
+        forward = float(self.get_parameter('lidar_forward_offset').value)
+        lidar_pose = (x + forward * np.cos(yaw), y + forward * np.sin(yaw), yaw)
+        return self._opponent_tracker.observe(
+            stamp_seconds(scan.header.stamp), ranges, float(scan.angle_min),
+            float(scan.angle_increment), lidar_pose, stamp_seconds(self._latest_odom_stamp))
+
+    def _opponent_now(self):
+        """[x, y, speed, tracked] of the other car at the time of the measured pose."""
+        if self._opponent_tracker is None:
+            return None
+        return self._opponent_tracker.opponent_at(stamp_seconds(self._latest_odom_stamp))
+
+    def _publish_opponent(self, opponent, now):
+        """The opponent's body as the controller places it now, for the viewer and the recording."""
+        if opponent is None:
+            return
+        cfg = self.config
+        marker = Marker()
+        marker.header.frame_id = self.get_parameter('path_frame').value
+        marker.header.stamp = now.to_msg()
+        marker.ns = 'opponent'
+        marker.type = Marker.CUBE
+        marker.action = Marker.ADD if opponent[3] > 0.5 else Marker.DELETE
+        yaw = self._opponent_tracker.route.heading(opponent[:2])
+        middle = 0.5 * (cfg.OPPONENT_FRONT - cfg.OPPONENT_REAR)
+        marker.pose.position.x = float(opponent[0] + middle * np.cos(yaw))
+        marker.pose.position.y = float(opponent[1] + middle * np.sin(yaw))
+        marker.pose.position.z = 0.1
+        marker.pose.orientation.z, marker.pose.orientation.w = float(np.sin(yaw / 2)), float(np.cos(yaw / 2))
+        marker.scale.x = cfg.OPPONENT_FRONT + cfg.OPPONENT_REAR
+        marker.scale.y = 2.0 * cfg.OPPONENT_HALF_WIDTH
+        marker.scale.z = 0.2
+        marker.color.r, marker.color.a = 1.0, 0.8
+        marker.text = f'{opponent[2]:.2f} m/s'
+        self._opponent_publisher.publish(marker)
 
     def _lookup_lidar_pose(self, scan_frame, scan_stamp):
         """Return the LiDAR pose relative to the odometry pose [forward m, left m, yaw].
@@ -1129,13 +1288,14 @@ class MPPI(Node):
                            if self.config.steering_delay_steps else None)
         return ControlObservation(
             x0.astype(np.float32), ranges, np.float32(elapsed), np.bool_(reset),
-            steering_prefix, self._latest_scan_pose)
+            steering_prefix, self._latest_scan_pose, self._opponent_now())
 
     def _publish_control_result(self, result, action, path_xy, observation, now):
         """Keep the state and grid on the device; publish what was read back."""
         self.control_state = result.state
         self.grid = result.grid
         self._publish_occupancy_grid(observation, now)
+        self._publish_opponent(observation.opponent, now)
         self._publish_drive(action, observation.x0, now)
         if path_xy is not None:
             self.path_publisher.history.try_record(path_xy, now.nanoseconds)
