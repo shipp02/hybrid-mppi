@@ -25,7 +25,7 @@ class MPPIConfig:
 
     # Cost: squared error to the reference [lateral, yaw, speed]
     Q: tuple = (20.0, 20.0, 20.0)
-    OBSTACLE_WEIGHT: float = 100.0  # scale of the blocked-cell penalty
+    OBSTACLE_WEIGHT: float = 10.0  # scale of the blocked-cell penalty
     CLEARANCE_WEIGHT: float = 0.0  # cost of coming near obstacles/walls (inside distance_cap)
     STOP_MARGIN: float = 0.3  # brake to stop this far before an obstacle on the plan [m]
 
