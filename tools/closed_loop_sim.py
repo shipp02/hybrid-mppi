@@ -14,6 +14,9 @@ round obstacle of radius 0.15 m).
     # obstacles recorded on the car, as map points (three boxes in a row; the car stopped):
     python3 tools/closed_loop_sim.py --track houston2.csv --max-speed 5 --map .../houston2.yaml \\
         --obstacles tools/scenarios/houston2_three_boxes.npy --start-s 63.1 --start-speed 2.33 --until-s 7
+    # another car 4 m ahead at 60 % of the route speeds; the LiDAR sees only the 12 cm
+    # target at its rear axle (scans at 15 Hz, as on the car):
+    ... --opponent-gap 4 --opponent-speed 0.6 --scan-rate 15 --set OPPONENT_AVOIDANCE=True
 
 Prints tracking error (rear axle, to the route), lap time, sliding, closest wall;
 with an obstacle: passed / contact / stopped. Needs JAX, SciPy, Pillow, PyYAML.
@@ -35,6 +38,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / 'mppi' / 'test'))
 sys.path.insert(0, str(ROOT / 'tools'))
 from test_control_step import controller as c  # noqa: E402  (controller code without ROS)
+from opponent_tracker import OpponentTracker  # noqa: E402
 from avoidance_sim import load_config  # noqa: E402
 
 LEVER = 0.27                                      # rear axle -> LiDAR / pose point [m]
@@ -71,6 +75,12 @@ def parse():
     ap.add_argument('--obstacles', default='', help='.npy of (x, y) map points added to the map as obstacles')
     ap.add_argument('--until-s', type=float, default=None, help='with --obstacles: passed at this arc length [m]')
     ap.add_argument('--duration', type=float, default=14.0, help='with --obstacles: give up after this long [s]')
+    ap.add_argument('--opponent-gap', type=float, default=None,
+                    help='another car starts this far ahead on the route [m]')
+    ap.add_argument('--opponent-speed', type=float, default=0.6, help='its speed, as a share of the route speeds')
+    ap.add_argument('--opponent-lat', type=float, default=0.0, help='its offset from the route, + left [m]')
+    ap.add_argument('--scan-rate', type=float, default=0.0, help='LiDAR scans per second; 0 = one per control tick')
+    ap.add_argument('--duration-opponent', type=float, default=25.0, help='with an opponent: stop after this long [s]')
     ap.add_argument('--save', default='', help='write the per-tick log (.npy)')
     return ap.parse_args()
 
@@ -90,6 +100,10 @@ def main():
     # route, as the node builds it
     path = Path(a.track) if Path(a.track).is_absolute() else ROOT / 'mppi' / 'waypoints' / a.track
     wp = np.loadtxt(path, delimiter=',', skiprows=1)
+    if open(path).readline().strip().replace(' ', '').lower().endswith('speed_ratio'):
+        params = yaml.safe_load(open(a.config))['mppi_node']['ros__parameters']
+        low, high = params.get('raceline_v_min', 1.5), params.get('raceline_v_max', 7.6)
+        wp[:, -1] = low + wp[:, -1] * (high - low)
     d = np.diff(wp[:, :2], axis=0)
     yaw = np.append(np.arctan2(d[:, 1], d[:, 0]), np.arctan2(d[-1, 1], d[-1, 0]))
     v_route = np.minimum(wp[:, -1] * a.speed_scale, cfg.MAX_SPEED)
@@ -157,6 +171,48 @@ def main():
         ex, ey = max(df - FRONT, -REAR - df, 0.0), max(abs(dl) - HALF_WIDTH, 0.0)
         return np.hypot(ex, ey) - BOX_R if (ex > 0 or ey > 0) else -BOX_R
 
+    TARGET = 0.06                                   # half side of the opponent's LiDAR target [m]
+    opponent_s = None if a.opponent_gap is None else 0.0   # set at the start, below
+    outline = np.column_stack((bf, bl))             # points on a car body, rear-axle frame
+
+    def opponent_pose(s):
+        position, heading = route_point(s, a.opponent_lat)
+        return position[0], position[1], heading
+
+    def opponent_speed(s):
+        position = route_point(s)[0]
+        return a.opponent_speed * float(v_route[np.argmin(np.hypot(wp[:, 0] - position[0], wp[:, 1] - position[1]))])
+
+    def to_frame(points, x, y, th):
+        dx, dy = points[:, 0] - x, points[:, 1] - y
+        return np.column_stack((np.cos(th) * dx + np.sin(th) * dy, -np.sin(th) * dx + np.cos(th) * dy))
+
+    def to_map(points, x, y, th):
+        return np.column_stack((x + np.cos(th) * points[:, 0] - np.sin(th) * points[:, 1],
+                                y + np.sin(th) * points[:, 0] + np.cos(th) * points[:, 1]))
+
+    def body_distance(points):
+        """Distance of rear-axle-frame points to the car body around that axle."""
+        along = np.maximum(np.maximum(points[:, 0] - FRONT, -REAR - points[:, 0]), 0.0)
+        return np.hypot(along, np.maximum(np.abs(points[:, 1]) - HALF_WIDTH, 0.0))
+
+    def opponent_gap(x, y, th, other):
+        """Smallest distance between the two car bodies (outline points of each against the other)."""
+        mine, theirs = to_map(outline, x, y, th), to_map(outline, *other)
+        return float(min(body_distance(to_frame(theirs, x, y, th)).min(),
+                         body_distance(to_frame(mine, *other)).min()))
+
+    def target_ranges(lx, ly, ang, other):
+        """Range of each beam to the opponent's target (a square at its rear axle), inf = missed."""
+        origin = to_frame(np.array([[lx, ly]]), *other)[0]
+        c, s_ = np.cos(ang - other[2]), np.sin(ang - other[2])
+        with np.errstate(divide='ignore', invalid='ignore'):
+            tx = np.stack(((-TARGET - origin[0]) / c, (TARGET - origin[0]) / c))
+            ty = np.stack(((-TARGET - origin[1]) / s_, (TARGET - origin[1]) / s_))
+        near = np.maximum(np.nanmin(tx, 0), np.nanmin(ty, 0))
+        far = np.minimum(np.nanmax(tx, 0), np.nanmax(ty, 0))
+        return np.where((far >= near) & (near > 0), near, np.inf)
+
     def lidar(lx, ly, th, with_box):
         ang = th + BEAMS
         px = lx + np.cos(ang)[:, None] * STEPS
@@ -173,6 +229,8 @@ def main():
             disc = b * b - (dx * dx + dy * dy - BOX_R ** 2)
             t = np.where((disc > 0) & (b > 0), b - np.sqrt(np.maximum(disc, 0.0)), np.inf)
             rng = np.minimum(rng, t)
+        if opponent_s is not None:
+            rng = np.minimum(rng, target_ranges(lx, ly, ang, opponent_pose(opponent_s)))
         return rng.astype(np.float32)
 
     # controller
@@ -193,11 +251,17 @@ def main():
     delta, steer_target, speed_target, setpoint = 0.0, 0.0, v0, v0
     history, pending, log = [], [], []
     box_visible = a.appear is None
+    if opponent_s is not None:
+        opponent_s = s_start + a.opponent_gap
+    tracker = OpponentTracker(wp[:, :2]) if cfg.OPPONENT_AVOIDANCE else None
+    scan, next_scan, min_opponent, t_ahead, opponent_log, closest = None, 0.0, np.inf, None, [], None
     t, next_tick, sliding, max_lat, replaced = 0.0, 0.0, 0, 0.0, 0
     progress, last_s = 0.0, project(*x[:2])[0]
     min_box, min_wall, min_speed, t_seen, verdict = np.inf, np.inf, np.inf, None, None
     route_time = lap / max(float(np.mean(v_route)), 0.3)
     t_end = a.laps * route_time * 1.6 + 2.0 if box is None else 14.0
+    if opponent_s is not None:
+        t_end = a.duration_opponent
     course_test = bool(a.obstacles) and a.until_s is not None
     if course_test:
         t_end, goal, t_pass = a.duration, (a.until_s - s_start) % lap, None
@@ -212,10 +276,16 @@ def main():
             pose = seen.copy()                                   # pose point = LiDAR
             pose[0] += LEVER * np.cos(seen[2])
             pose[1] += LEVER * np.sin(seen[2])
-            ranges = lidar(pose[0], pose[1], pose[2], box is not None and box_visible)
-            obs = c.ControlObservation(pose.astype(np.float32), ranges, np.float32(min(period, cfg.DT)),
+            if scan is None or not a.scan_rate or t >= next_scan - 1e-9:
+                ranges = lidar(pose[0], pose[1], pose[2], box is not None and box_visible)
+                if tracker is not None:
+                    ranges = tracker.observe(t - a.pose_age, ranges, BEAMS[0], BEAMS[1] - BEAMS[0], pose[:3])
+                scan = (ranges, pose[:3].astype(np.float32))
+                next_scan += 1.0 / a.scan_rate if a.scan_rate else 0.0
+            tracked = None if tracker is None else tracker.opponent_at(t - a.pose_age)
+            obs = c.ControlObservation(pose.astype(np.float32), scan[0], np.float32(min(period, cfg.DT)),
                                        np.bool_(False), sent.prefix_at(int(round(t * 1e9))) if nd else None,
-                                       pose[:3].astype(np.float32))
+                                       scan[1], tracked)
             result = c.control_step(state, obs, course, grid, cfg)
             state, grid = result.state, result.grid
             replaced += bool(result.one_side)
@@ -226,6 +296,9 @@ def main():
             pending.append((t + a.compute + a.act_delay, steer, speed))
             s_now, lateral = project(*x[:2])
             log.append((t, steer, speed, x[0], x[1], x[3], lateral, wall_gap(*x[:3])))
+            if opponent_s is not None:
+                seen_at = np.full(3, np.nan) if tracked is None or tracked[3] < 0.5 else tracked[:3]
+                opponent_log.append((t, *opponent_pose(opponent_s)[:2], opponent_speed(opponent_s), *seen_at))
             next_tick += period
         while pending and pending[0][0] <= t:
             _, steer_target, speed_target = pending.pop(0)
@@ -252,8 +325,21 @@ def main():
             if progress >= goal:
                 t_pass = t
                 break
-        elif box is None and progress >= a.laps * lap:
+        elif box is None and opponent_s is None and progress >= a.laps * lap:
             break
+        if opponent_s is not None:
+            opponent_s += opponent_speed(opponent_s) * H_SIM
+            gap_now = opponent_gap(*x[:3], opponent_pose(opponent_s))
+            if gap_now < min_opponent:
+                min_opponent, closest = gap_now, (
+                    t, x[3], opponent_speed(opponent_s),
+                    *to_frame(np.array([opponent_pose(opponent_s)[:2]]), *x[:3])[0])
+            min_wall = min(min_wall, wall_gap(*x[:3]))
+            lead = (s_now - opponent_s + lap / 2) % lap - lap / 2
+            if t_ahead is None and lead > FRONT + REAR + 1.0:
+                t_ahead = t
+            if t_ahead is not None and t > t_ahead + 3.0:
+                break
         if box is not None:
             lx, ly = x[0] + LEVER * np.cos(x[2]), x[1] + LEVER * np.sin(x[2])
             if not box_visible and np.hypot(box[0] - lx, box[1] - ly) - BOX_R <= a.appear:
@@ -288,6 +374,20 @@ def main():
             verdict = 'stopped' if x[3] < 0.05 else 'not past'
         print(f'BOX s={a.box_s} lat={a.box_lat:+.2f} appear={a.appear} seed {a.seed}: {verdict:12s} '
               f'box gap {100 * min_box:5.1f} cm, wall gap {100 * min_wall:5.1f} cm, lowest speed {min_speed:.2f}')
+    if opponent_s is not None:
+        O = np.array(opponent_log)
+        seen = np.isfinite(O[:, 4])
+        error = np.hypot(O[seen, 1] - O[seen, 4], O[seen, 2] - O[seen, 5])
+        verdict = ('CONTACT car' if min_opponent <= 0 else 'CONTACT wall' if min_wall <= 0
+                   else 'passed' if t_ahead is not None else 'behind')
+        print(f'OPPONENT gap {a.opponent_gap:g} m, speed x{a.opponent_speed:g}, lat {a.opponent_lat:+.2f}, '
+              f'seed {a.seed}: {verdict:12s} '
+              f'{"ahead after %5.2f s" % t_ahead if t_ahead is not None else "never ahead      "}, '
+              f'car gap {100 * min_opponent:5.1f} cm, wall gap {100 * min_wall:5.1f} cm, '
+              f'tracked {np.mean(seen):.0%} of the time, position error '
+              f'{100 * np.median(error) if seen.any() else float("nan"):.0f} cm median, '
+              f'our speed mean {L[:, 5].mean():.2f} | closest at {closest[0]:.2f} s: our speed {closest[1]:.2f}, '
+              f'its speed {closest[2]:.2f}, its rear axle {closest[3]:+.2f} m ahead and {closest[4]:+.2f} m left of ours')
     if course_test:
         verdict = ('CONTACT' if min_wall <= 0 else 'passed' if t_pass is not None
                    else 'stopped' if x[3] < 0.05 else 'not past')
