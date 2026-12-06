@@ -10,6 +10,12 @@ round obstacle of radius 0.15 m).
     python3 tools/closed_loop_sim.py --track testmap2_ring_v3.csv --max-speed 3 \\
         --map ../../map_waypoints/buffer/maps/testmap/testmap.yaml
     ... --box-s 5.5 --box-lat 0.1 --appear 1.5     # obstacle on the route at 5.5 m
+    # rolling obstacle crossing left -> right across the track as the car approaches
+    # (starts rolling so it reaches --box-lat-end --box-lead-time seconds before the
+    # car's front bumper would reach the endpoint at its current speed):
+    ... --box-s 15.0 --box-lat 0.25 --box-lat-end -0.90 --box-lat-speed 1.2 --box-lead-time 0.35
+    # mirror (right -> left):
+    ... --box-s 15.0 --box-lat -0.25 --box-lat-end 0.90 --box-lat-speed 1.2 --box-lead-time 0.35
     ... --set PROGRESS_WEIGHT=3 T=1024             # any MPPIConfig field
     # obstacles recorded on the car, as map points (three boxes in a row; the car stopped):
     python3 tools/closed_loop_sim.py --track houston2.csv --max-speed 5 --map .../houston2.yaml \\
@@ -17,6 +23,16 @@ round obstacle of radius 0.15 m).
     # another car 4 m ahead at 60 % of the route speeds; the LiDAR sees only the 12 cm
     # target at its rear axle (scans at 15 Hz, as on the car):
     ... --opponent-gap 4 --opponent-speed 0.6 --scan-rate 15 --set OPPONENT_AVOIDANCE=True
+    # houston1 + houston2_raceline clean 1-lap baseline and rolling-box checks:
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --laps 1 --max-speed 5.0
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat -0.4 --box-lat-end 0.4 --box-lat-speed 1.0 --max-speed 5.0 --scan-rate 15
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat 0.4 --box-lat-end -0.4 --box-lat-speed 1.0 --max-speed 5.0 --scan-rate 15
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat -0.3 --box-lat-end 0.8 --box-lat-speed 1.2 --max-speed 6.5 --scan-rate 15
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 18.0 --box-s 27.0 --box-lat -0.5 --box-lat-end 0.5 --box-lat-speed 0.8 --max-speed 5.0 --scan-rate 15
+    # late-crossing / chase stress tests (needs 2D obstacle velocity prediction to switch cleanly):
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat -0.2 --box-lat-end 0.8 --box-lat-speed 1.0 --box-lead-time 0.15 --max-speed 5.0 --scan-rate 15
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat -0.5 --box-lat-end 0.5 --box-lat-speed 1.0 --box-lead-time 0.0 --max-speed 5.0 --scan-rate 15
+    python3 tools/closed_loop_sim.py --track houston2_raceline.csv --map ../../houston1.yaml --start-s 59.0 --box-s 6.0 --box-lat 0.5 --box-lat-end -0.5 --box-lat-speed 1.0 --box-lead-time 0.0 --max-speed 5.0 --scan-rate 15
 
 Prints tracking error (rear axle, to the route), lap time, sliding, closest wall;
 with an obstacle: passed / contact / stopped. Needs JAX, SciPy, Pillow, PyYAML.
@@ -71,10 +87,21 @@ def parse():
     ap.add_argument('--start-speed', type=float, default=None)
     ap.add_argument('--box-s', type=float, default=None, help='obstacle at this arc length [m]')
     ap.add_argument('--box-lat', type=float, default=0.0, help='its offset from the route, + left [m]')
+    ap.add_argument('--box-lat-end', type=float, default=None,
+                    help='target lateral offset [m] when rolling across the track (default: stay at --box-lat)')
+    ap.add_argument('--box-lat-speed', type=float, default=0.0,
+                    help='lateral rolling speed [m/s] toward --box-lat-end (0 = stationary)')
+    ap.add_argument('--box-lead-time', type=float, default=0.35,
+                    help='start rolling when TTC to the endpoint <= cross_time + this [s]')
+    ap.add_argument('--box-lead-jitter', type=float, default=0.0,
+                    help='optional uniform +-jitter [s] on --box-lead-time (uses --seed)')
+    ap.add_argument('--box-roll-at', type=float, default=None,
+                    help='start rolling when front bumper is this close [m] to the endpoint (overrides TTC)')
     ap.add_argument('--appear', type=float, default=None, help='it appears when the LiDAR is this close [m]')
     ap.add_argument('--obstacles', default='', help='.npy of (x, y) map points added to the map as obstacles')
     ap.add_argument('--until-s', type=float, default=None, help='with --obstacles: passed at this arc length [m]')
-    ap.add_argument('--duration', type=float, default=14.0, help='with --obstacles: give up after this long [s]')
+    ap.add_argument('--duration', type=float, default=14.0,
+                    help='with --obstacles or --box-s: give up after this long [s]')
     ap.add_argument('--opponent-gap', type=float, default=None,
                     help='another car starts this far ahead on the route [m]')
     ap.add_argument('--opponent-speed', type=float, default=0.6, help='its speed, as a share of the route speeds')
@@ -82,7 +109,43 @@ def parse():
     ap.add_argument('--scan-rate', type=float, default=0.0, help='LiDAR scans per second; 0 = one per control tick')
     ap.add_argument('--duration-opponent', type=float, default=25.0, help='with an opponent: stop after this long [s]')
     ap.add_argument('--save', default='', help='write the per-tick log (.npy)')
-    return ap.parse_args()
+    a = ap.parse_args()
+    if a.box_lat_speed < 0:
+        ap.error('--box-lat-speed must be nonnegative')
+    if a.box_lead_jitter < 0:
+        ap.error('--box-lead-jitter must be nonnegative')
+    if a.box_roll_at is not None and a.box_roll_at < 0:
+        ap.error('--box-roll-at must be nonnegative')
+    return a
+
+
+def effective_lead_time(lead_time, jitter, seed):
+    """Return --box-lead-time with optional deterministic per-seed uniform jitter."""
+    if jitter <= 0.0:
+        return lead_time
+    return lead_time + float(np.random.default_rng(seed).uniform(-jitter, jitter))
+
+
+def should_start_rolling(x, s_now, lap, box_s, box_end, cross_time, lead_time, roll_at):
+    """Check whether the obstacle should start rolling toward `box_end` on this step."""
+    ahead_s = (box_s - s_now) % lap
+    if not (0.0 < ahead_s < 0.5 * lap):
+        return False, np.inf, np.inf
+    front_x = x[0] + FRONT * np.cos(x[2])
+    front_y = x[1] + FRONT * np.sin(x[2])
+    dist_to_end = max(float(np.hypot(box_end[0] - front_x, box_end[1] - front_y)) - BOX_R, 0.0)
+    ttc = dist_to_end / max(float(x[3]), 0.1)
+    trigger = dist_to_end <= roll_at if roll_at is not None else ttc <= cross_time + lead_time
+    return trigger, dist_to_end, ttc
+
+
+def advance_box_lat(lat_now, lat_end, lat_speed, dt):
+    """Move lateral offset toward `lat_end` at `lat_speed`, clamping at `lat_end`."""
+    delta = lat_end - lat_now
+    step = lat_speed * dt
+    if abs(delta) <= step:
+        return lat_end, True
+    return lat_now + np.copysign(step, delta), False
 
 
 def main():
@@ -163,7 +226,13 @@ def main():
         by = y + np.sin(th) * bf + np.cos(th) * bl
         return float(wall_dist[cells(bx, by)].min())
 
-    box = None if a.box_s is None else route_point(a.box_s, a.box_lat)[0]
+    box_lat_end = a.box_lat if a.box_lat_end is None else a.box_lat_end
+    box_lat_now = a.box_lat
+    box_crossing = a.box_s is not None and a.box_lat_speed > 0.0 and not np.isclose(box_lat_end, a.box_lat)
+    box = None if a.box_s is None else route_point(a.box_s, box_lat_now)[0]
+    box_end = None if a.box_s is None else route_point(a.box_s, box_lat_end)[0]
+    box_cross_time = abs(box_lat_end - a.box_lat) / a.box_lat_speed if box_crossing else 0.0
+    box_lead_time = effective_lead_time(a.box_lead_time, a.box_lead_jitter, a.seed)
 
     def box_gap(x, y, th):
         df = np.cos(th) * (box[0] - x) + np.sin(th) * (box[1] - y)
@@ -213,7 +282,7 @@ def main():
         far = np.minimum(np.nanmax(tx, 0), np.nanmax(ty, 0))
         return np.where((far >= near) & (near > 0), near, np.inf)
 
-    def lidar(lx, ly, th, with_box):
+    def lidar(lx, ly, th, with_box, box_pos=None):
         ang = th + BEAMS
         px = lx + np.cos(ang)[:, None] * STEPS
         py = ly + np.sin(ang)[:, None] * STEPS
@@ -224,7 +293,8 @@ def main():
         hit[inside] = occ[i[inside], j[inside]]
         rng = STEPS[np.where(hit.any(1), hit.argmax(1), len(STEPS) - 1)]
         if with_box:
-            dx, dy = box[0] - lx, box[1] - ly
+            bx, by = box if box_pos is None else box_pos
+            dx, dy = bx - lx, by - ly
             b = dx * np.cos(ang) + dy * np.sin(ang)
             disc = b * b - (dx * dx + dy * dy - BOX_R ** 2)
             t = np.where((disc > 0) & (b > 0), b - np.sqrt(np.maximum(disc, 0.0)), np.inf)
@@ -250,8 +320,10 @@ def main():
     v0 = v0 if a.start_speed is None else a.start_speed
     x = np.array([p0[0], p0[1], h0, v0])
     delta, steer_target, speed_target, setpoint = 0.0, 0.0, v0, v0
-    history, pending, log = [], [], []
+    history, box_history, pending, log, diag_log = [], [], [], [], []
     box_visible = a.appear is None
+    box_rolling, box_settled = False, not box_crossing
+    t_roll, roll_dist, roll_ttc, t_settled, t_at_box = None, None, None, None, None
     if opponent_s is not None:
         opponent_s = s_start + a.opponent_gap
     tracker = OpponentTracker(wp[:, :2]) if cfg.OPPONENT_AVOIDANCE else None
@@ -260,7 +332,7 @@ def main():
     progress, last_s = 0.0, project(*x[:2])[0]
     min_box, min_wall, min_speed, t_seen, verdict = np.inf, np.inf, np.inf, None, None
     route_time = lap / max(float(np.mean(v_route)), 0.3)
-    t_end = a.laps * route_time * 1.6 + 2.0 if box is None else 14.0
+    t_end = a.laps * route_time * 1.6 + 2.0 if box is None else a.duration
     if opponent_s is not None:
         t_end = a.duration_opponent
     course_test = bool(a.obstacles) and a.until_s is not None
@@ -278,7 +350,12 @@ def main():
             pose[0] += LEVER * np.cos(seen[2])
             pose[1] += LEVER * np.sin(seen[2])
             if scan is None or not a.scan_rate or t >= next_scan - 1e-9:
-                ranges = lidar(pose[0], pose[1], pose[2], box is not None and box_visible)
+                box_seen = box
+                for ts, bs in reversed(box_history):
+                    if ts <= t - a.pose_age:
+                        box_seen = bs
+                        break
+                ranges = lidar(pose[0], pose[1], pose[2], box is not None and box_visible, box_seen)
                 if tracker is not None:
                     ranges = tracker.observe(t - a.pose_age, ranges, BEAMS[0], BEAMS[1] - BEAMS[0], pose[:3])
                 scan = (ranges, pose[:3].astype(np.float32))
@@ -290,6 +367,13 @@ def main():
             result = c.control_step(state, obs, course, grid, cfg)
             state, grid = result.state, result.grid
             replaced += bool(result.one_side)
+            if result.diagnostics is not None:
+                d = result.diagnostics
+                diag_log.append((
+                    int(d.committed_side), bool(d.mode_switch), bool(d.std_reset),
+                    float(d.mode_cost_gap), float(d.route_weight), float(d.escape_weight),
+                    float(d.min_clearance),
+                ))
             accel, steer = (float(v) for v in result.action)
             setpoint, speed = c.speed_command(setpoint, pose[3], accel, cfg)
             if nd:
@@ -317,6 +401,9 @@ def main():
         x[2] += yaw_rate * H_SIM
         history.append((t, x.copy()))
         history = history[-100:]
+        if box is not None:
+            box_history.append((t, box.copy()))
+            box_history = box_history[-100:]
         s_now = project(*x[:2])[0]
         progress += (s_now - last_s + lap / 2) % lap - lap / 2
         last_s = s_now
@@ -347,6 +434,18 @@ def main():
                 box_visible = True
             if box_visible and t_seen is None:
                 t_seen = t
+            if box_crossing and box_visible and not box_rolling:
+                trigger, dist_now, ttc_now = should_start_rolling(
+                    x, s_now, lap, a.box_s, box_end, box_cross_time, box_lead_time, a.box_roll_at)
+                if trigger:
+                    box_rolling, t_roll, roll_dist, roll_ttc = True, t, dist_now, ttc_now
+            if box_rolling and not box_settled:
+                box_lat_now, box_settled = advance_box_lat(box_lat_now, box_lat_end, a.box_lat_speed, H_SIM)
+                box = route_point(a.box_s, box_lat_now)[0]
+                if box_settled:
+                    t_settled = t
+            if t_at_box is None and box_rolling and (s_now + FRONT + BOX_R - a.box_s + lap / 2) % lap - lap / 2 >= 0.0:
+                t_at_box = t
             min_box = min(min_box, box_gap(*x[:3]))
             min_wall = min(min_wall, wall_gap(*x[:3]))
             if t_seen is not None:
@@ -366,6 +465,26 @@ def main():
           f'sliding {100 * sliding * H_SIM / t:.1f} % | lateral accel max {max_lat:.2f} | '
           f'wall gap min {100 * L[run, 7].min():.0f} cm | mean replaced in {replaced}/{len(L)} ticks | '
           f'{time.time() - wall0:.0f} s')
+    if diag_log:
+        D = np.array(diag_log, dtype=float)
+        sides, switches, resets = D[:, 0], int(D[:, 1].sum()), int(D[:, 2].sum())
+        obs = np.abs(sides) > 0.5
+        gaps = D[np.isfinite(D[:, 3]), 3]
+        mr, me = float(D[:, 4].mean()), float(D[:, 5].mean())
+        obs_str = (
+            f' | (obs): exploit={100*(1 - D[obs, 4].mean() - D[obs, 5].mean()):.1f}% '
+            f'route={100*D[obs, 4].mean():.1f}% escape={100*D[obs, 5].mean():.1f}%'
+            if obs.any() else ''
+        )
+        gap_str = (
+            f'cost_gap p50={np.median(gaps):.1f} p95={np.percentile(gaps, 95):.1f} (n={len(gaps)})'
+            if gaps.size else 'cost_gap n/a'
+        )
+        print(f'Multi-modal: committed={100*obs.mean():.1f}% (L {100*(sides > 0.5).mean():.1f}%, '
+              f'R {100*(sides < -0.5).mean():.1f}%) | switches={switches} | std_resets={resets} | '
+              f'weights (all): exploit={100*(1 - mr - me):.1f}% route={100*mr:.1f}% escape={100*me:.1f}%'
+              f'{obs_str} | {gap_str} | min_clearance min={100*D[:, 6].min():.1f} cm '
+              f'p5={100*np.percentile(D[:, 6], 5):.1f} cm')
     if box is not None:
         if min_box <= 0:
             verdict = 'CONTACT box'
@@ -373,8 +492,17 @@ def main():
             verdict = 'CONTACT wall'
         elif verdict is None:
             verdict = 'stopped' if x[3] < 0.05 else 'not past'
-        print(f'BOX s={a.box_s} lat={a.box_lat:+.2f} appear={a.appear} seed {a.seed}: {verdict:12s} '
-              f'box gap {100 * min_box:5.1f} cm, wall gap {100 * min_wall:5.1f} cm, lowest speed {min_speed:.2f}')
+        lat_desc = f'{a.box_lat:+.2f}->{box_lat_end:+.2f}@{a.box_lat_speed:.2f}' if box_crossing else f'{a.box_lat:+.2f}'
+        roll_desc = ''
+        if box_crossing:
+            if t_roll is None:
+                roll_desc = ' | never rolled'
+            else:
+                settled_str = f'{t_settled:.2f}s' if t_settled is not None else 'moving'
+                arrive_str = f', bumper@box={t_at_box:.2f}s' if t_at_box is not None else ''
+                roll_desc = f' | roll t={t_roll:.2f}s (dist={roll_dist:.2f}m, ttc={roll_ttc:.2f}s) -> end@{settled_str}{arrive_str}'
+        print(f'BOX s={a.box_s} lat={lat_desc} appear={a.appear} seed {a.seed}: {verdict:12s} '
+              f'box gap {100 * min_box:5.1f} cm, wall gap {100 * min_wall:5.1f} cm, lowest speed {min_speed:.2f}{roll_desc}')
     if opponent_s is not None:
         O = np.array(opponent_log)
         seen = np.isfinite(O[:, 4])

@@ -492,11 +492,13 @@ def obstacle_pass_side(clearances, laterals, distance_cap, fallback_proximity=No
     return jnp.where(encounter_lateral >= 0.0, 1.0, -1.0)
 
 
-def rollout_score(U, x0, ref, cfg, grid, steering_prefix=None, route=None, opponent=None):
-    """Total cost, maximum obstacle depth, and per-step clearance of one control sequence."""
-    X = simulate(x0, U, cfg, steering_prefix)
-    parts, clearance, _ = evaluate_rollout(X, U, ref, cfg, grid, route, opponent)
-    return jnp.sum(total_cost(parts)), jnp.max(parts['depth']), clearance
+def rollout_scores(U_batch, x0, ref, cfg, grid, steering_prefix=None, route=None, opponent=None):
+    """Total cost, maximum obstacle depth, and per-step clearance for a batch (B, H, NU)."""
+    X = rollout(x0, U_batch, cfg, steering_prefix)
+    parts, clearances, _ = jax.vmap(
+        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None))(
+        X, U_batch, ref, cfg, grid, route, opponent)
+    return jnp.sum(total_cost(parts), axis=1), jnp.max(parts['depth'], axis=1), clearances
 
 
 class ModeDiagnostics(NamedTuple):
@@ -520,23 +522,25 @@ def partition_weight_shares(weights, cfg):
     return route_w, escape_w
 
 
-def mode_candidate(mask, least, samples, S, C, depths, min_depth,
-                   x0, ref, cfg, grid, steering_prefix, route, opponent):
-    """MPPI-weighted plan for one passing side, falling back to its best sample if deeper."""
+def mode_mean(mask, least, samples, S, C, cfg):
+    """MPPI-weighted mean control, weights, best sample index, and presence flag."""
     has_samples = jnp.any(mask)
     safe_mask = jnp.where(has_samples, mask, least)
     weights = mppi_weights(S, cfg, safe_mask)
     U_mean = jnp.sum(weights[:, :, None] * samples, axis=0)
     best = jnp.argmin(jnp.where(safe_mask, jnp.sum(C, axis=1), jnp.inf))
-    J_mean, depth_mean, clr_mean = rollout_score(
-        U_mean, x0, ref, cfg, grid, steering_prefix, route, opponent)
+    return U_mean, weights, best, has_samples
+
+
+def resolve_mode(U_mean, best, has_samples, J_mean, depth_mean, clr_mean,
+                 samples, C, depths, min_depth):
+    """Fallback to the mode's cheapest sample if averaging clips deeper into an obstacle."""
     use_best = depth_mean > depths[best] + DEPTH_TOLERANCE
     U_mode = jnp.where(use_best, samples[best], U_mean)
     J_mode = jnp.where(use_best, jnp.sum(C[best]), J_mean)
     depth_mode = jnp.where(use_best, depths[best], depth_mean)
-    clr_mode = clr_mean  # matches U_mean when safe; best-sample clearance is >= inflation_radius
     valid = has_samples & (depth_mode <= min_depth + DEPTH_TOLERANCE)
-    return U_mode, weights, jnp.where(valid, J_mode, jnp.inf), depth_mode, clr_mode, valid
+    return U_mode, jnp.where(valid, J_mode, jnp.inf), clr_mean, valid
 
 
 def hysteresis_side(committed_side, J_left, valid_left, J_right, valid_right, margin):
@@ -555,37 +559,41 @@ def hysteresis_side(committed_side, J_left, valid_left, J_right, valid_right, ma
     )
 
 
-def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
+def select_best_mode(samples, clearances, laterals, S, C, depths,
                      committed_side, x0, ref, cfg, grid, steering_prefix=None,
                      route=None, opponent=None):
     """Choose between unconstrained MPPI and mode-separated left/right plans with hysteresis.
 
-    Returns (controls, weights, new_committed_side, one_side, diagnostics).
+    Evaluates `U_all` to locate obstacle encounters, then batches left and right mode
+    rollouts into a single GPU call. Returns (controls, weights, new_committed_side,
+    one_side, diagnostics).
     """
     min_depth = jnp.min(depths)
     least = depths <= min_depth + DEPTH_TOLERANCE
     w_all = mppi_weights(S, cfg, least)
     U_all = jnp.sum(w_all[:, :, None] * samples, axis=0)
-    _, depth_all, clr_all = rollout_score(
-        U_all, x0, ref, cfg, grid, steering_prefix, route, opponent)
-    _, _, clr_route = rollout_score(
-        U_route, x0, ref, cfg, grid, steering_prefix, route, opponent)
+    _, depths_all, clrs_all = rollout_scores(
+        U_all[None], x0, ref, cfg, grid, steering_prefix, route, opponent)
+    depth_all, clr_all = depths_all[0], clrs_all[0]
 
     cap = grid.spec.distance_cap - 1e-4
-    no_obstacle = (jnp.min(clr_all) >= cap) & (jnp.min(clr_route) >= cap)
-    fallback_prox = jnp.maximum(
-        jnp.maximum(grid.spec.distance_cap - clr_route, 0.0),
-        jnp.maximum(grid.spec.distance_cap - clr_all, 0.0),
-    )
+    colliding_mean = depth_all > min_depth + DEPTH_TOLERANCE
+    no_obstacle = (jnp.min(clr_all) >= cap) & (~colliding_mean)
+    fallback_prox = jnp.maximum(grid.spec.distance_cap - clr_all, 0.0)
     side = obstacle_pass_side(clearances, laterals, grid.spec.distance_cap, fallback_prox)
 
-    U_left, w_left, J_left, _, clr_left, valid_left = mode_candidate(
-        least & (side > 0), least, samples, S, C, depths, min_depth,
-        x0, ref, cfg, grid, steering_prefix, route, opponent)
-    U_right, w_right, J_right, _, clr_right, valid_right = mode_candidate(
-        least & (side < 0), least, samples, S, C, depths, min_depth,
+    U_l_mean, w_left, best_l, has_l = mode_mean(least & (side > 0), least, samples, S, C, cfg)
+    U_r_mean, w_right, best_r, has_r = mode_mean(least & (side < 0), least, samples, S, C, cfg)
+    J_modes, depths_modes, clrs_modes = rollout_scores(
+        jnp.stack((U_l_mean, U_r_mean)),
         x0, ref, cfg, grid, steering_prefix, route, opponent)
 
+    U_left, J_left, clr_left, valid_left = resolve_mode(
+        U_l_mean, best_l, has_l, J_modes[0], depths_modes[0], clrs_modes[0],
+        samples, C, depths, min_depth)
+    U_right, J_right, clr_right, valid_right = resolve_mode(
+        U_r_mean, best_r, has_r, J_modes[1], depths_modes[1], clrs_modes[1],
+        samples, C, depths, min_depth)
     any_valid = valid_left | valid_right
     chosen = hysteresis_side(
         committed_side, J_left, valid_left, J_right, valid_right, cfg.MODE_SWITCH_MARGIN)
@@ -596,11 +604,9 @@ def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
     w_out = jnp.where(use_mode, jnp.where(use_left, w_left, w_right), w_all)
     clr_out = jnp.where(use_mode, jnp.where(use_left, clr_left, clr_right), clr_all)
 
-    colliding_mean = depth_all > min_depth + DEPTH_TOLERANCE
     one_side = use_mode & colliding_mean
     mode_switch = (committed_side != 0) & (new_side != 0) & (new_side != committed_side)
-    std_reset = (new_side != 0) & (new_side != committed_side) & (
-        (committed_side != 0) | colliding_mean)
+    std_reset = mode_switch | ((new_side != 0) & (new_side != committed_side) & colliding_mean)
     both_valid = use_mode & valid_left & valid_right
     cost_gap = jnp.where(both_valid, jnp.where(use_left, J_right - J_left, J_left - J_right), jnp.nan)
     route_w, escape_w = partition_weight_shares(w_out, cfg)
@@ -645,7 +651,7 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
     U_new, weights, new_side, one_side, diagnostics = select_best_mode(
         samples, clearances, laterals, S, C, jnp.max(parts['depth'], axis=1),
-        U_route, jnp.asarray(committed_side, dtype=jnp.int32),
+        jnp.asarray(committed_side, dtype=jnp.int32),
         x0, ref, cfg, grid, steering_prefix, route, opponent)
     U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix, opponent)
 

@@ -45,7 +45,7 @@ mppi_node:
     exploit_fraction: 0.50
     route_prior_fraction: 0.20
     side_bias_steer: 0.25
-    mode_switch_margin: 150.0
+    mode_switch_margin: 250.0
 
     # Cost per step: q = [lateral, yaw, speed] weights on the squared error to the reference.
     # The speed weight decides between stopping and driving around an obstacle: stopped,
