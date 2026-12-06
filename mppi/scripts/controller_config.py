@@ -19,9 +19,12 @@ class MPPIConfig:
     COV_UPDATE: bool = True  # adapt the sampling std of each step
     U_STD_MIN: tuple = (0.3, 0.03)  # covariance update: floor of the std
     COV_ALPHA: float = 0.5  # covariance update: blend of the new std
-    # Share of the samples kept as escape candidates (full U_STD, one of them full
-    # braking); they do not enter the normal update, only the choice of a way around
-    EXPLORE_FRACTION: float = 0.25
+    # Multi-modal sampling partition: exploit (warm-start), route-center prior, and
+    # equal left/right escape priors with the remaining fraction (sample 0 = full braking).
+    EXPLOIT_FRACTION: float = 0.50
+    ROUTE_PRIOR_FRACTION: float = 0.20
+    SIDE_BIAS_STEER: float = 0.25  # [rad] steering bias for left/right escape seeds
+    MODE_SWITCH_MARGIN: float = 150.0  # cost margin required to switch committed passing side
 
     # Cost: squared error to the reference [lateral, yaw, speed]
     Q: tuple = (20.0, 20.0, 20.0)
@@ -84,8 +87,16 @@ class MPPIConfig:
 
     def __post_init__(self):
         """Reject unusable settings before tracing any rollout."""
-        if not 0.0 <= self.EXPLORE_FRACTION < 1.0:
-            raise ValueError('explore_fraction must lie in [0, 1)')
+        if not 0.0 < self.EXPLOIT_FRACTION <= 1.0:
+            raise ValueError('exploit_fraction must lie in (0, 1]')
+        if not 0.0 <= self.ROUTE_PRIOR_FRACTION <= 1.0:
+            raise ValueError('route_prior_fraction must lie in [0, 1]')
+        if self.EXPLOIT_FRACTION + self.ROUTE_PRIOR_FRACTION > 1.0 + 1e-9:
+            raise ValueError('exploit_fraction + route_prior_fraction must not exceed 1.0')
+        if not math.isfinite(self.SIDE_BIAS_STEER) or self.SIDE_BIAS_STEER < 0.0:
+            raise ValueError('side_bias_steer must be finite and nonnegative')
+        if not math.isfinite(self.MODE_SWITCH_MARGIN) or self.MODE_SWITCH_MARGIN < 0.0:
+            raise ValueError('mode_switch_margin must be finite and nonnegative')
         if not 0.0 <= self.PERIOD <= self.DT:
             raise ValueError('period must lie in [0, dt]: the plan is shifted by at most one step per tick')
         if self.H < 1 or self.T < 1:

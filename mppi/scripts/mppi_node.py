@@ -240,13 +240,8 @@ def steering_grip_speed(delta, cfg):
     return jnp.sqrt(a_lat * cfg.WB / jnp.maximum(jnp.abs(jnp.tan(delta)) - lost_to_understeer, 1e-3))
 
 
-def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
-    """Per-step cost terms of one rollout X (H+1, NX) against the reference.
-
-    route (race mode, see route_ahead): errors to the nearest route point instead of
-    the time-indexed reference, and the speed target is as fast as the grip allows.
-    opponent (see predict_opponent): its body counts as an obstacle like a scan hit.
-    """
+def evaluate_rollout(X, U, ref, cfg, grid, route=None, opponent=None):
+    """Per-step cost terms, raw clearance, and signed lateral offset for one rollout."""
     q_lateral, q_yaw, q_speed = cfg.Q
     grip_speed = steering_grip_speed(U[:, 1], cfg)
     if route is None:
@@ -279,8 +274,19 @@ def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
     spec = grid.spec
     nearness = jnp.clip((spec.distance_cap - clearance)
                         / (spec.distance_cap - spec.inflation_radius), 0.0, 1.0)
-    return dict(tracking=tracking, obstacle=obstacle,
-                clearance=cfg.CLEARANCE_WEIGHT * nearness ** 2, depth=depth)
+    parts = dict(tracking=tracking, obstacle=obstacle,
+                 clearance=cfg.CLEARANCE_WEIGHT * nearness ** 2, depth=depth)
+    return parts, clearance, lateral
+
+
+def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
+    """Per-step cost terms of one rollout X (H+1, NX) against the reference.
+
+    route (race mode, see route_ahead): errors to the nearest route point instead of
+    the time-indexed reference, and the speed target is as fast as the grip allows.
+    opponent (see predict_opponent): its body counts as an obstacle like a scan hit.
+    """
+    return evaluate_rollout(X, U, ref, cfg, grid, route, opponent)[0]
 
 
 def total_cost(parts):
@@ -306,22 +312,45 @@ def select_top_paths(X, C, parts):
 
 # ---------------------------------------------------------------- sampling and update
 
-def explore_count(cfg):
-    """How many of the T samples are escape candidates (see sample_controls)."""
-    return int(cfg.T * cfg.EXPLORE_FRACTION)
+def sample_partition(cfg):
+    """Fixed partition sizes (left, right, route, exploit) summing to cfg.T."""
+    t_exploit = max(1, int(cfg.T * cfg.EXPLOIT_FRACTION))
+    t_route = min(int(cfg.T * cfg.ROUTE_PRIOR_FRACTION), cfg.T - t_exploit)
+    remaining = cfg.T - t_exploit - t_route
+    t_left = remaining // 2
+    t_right = remaining - t_left
+    return t_left, t_right, t_route, t_exploit
 
 
-def sample_controls(key, U, U_std, cfg):
-    """T sequences around U (T, H, NU): uniform with the given std, inside the bounds.
+def route_prior_controls(x0, ref, cfg):
+    """Neutral route-tracking control seed (H, NU) toward `ref` from `x0`."""
+    look_idx = min(cfg.H, max(1, int(round(0.4 / cfg.DT))))
+    dx = ref[look_idx, 0] - x0[0]
+    dy = ref[look_idx, 1] - x0[1]
+    local_x = jnp.cos(x0[2]) * dx + jnp.sin(x0[2]) * dy
+    local_y = -jnp.sin(x0[2]) * dx + jnp.cos(x0[2]) * dy
+    ld2 = jnp.maximum(local_x ** 2 + local_y ** 2, 0.25)
+    pp_steer = jnp.arctan(2.0 * cfg.WB * local_y / ld2)
 
-    The noise is correlated over time (AR(1), NOISE_RHO), so a sample is a smooth
-    deviation from U rather than independent jitter at every step.
+    dyaw = jnp.arctan2(jnp.sin(ref[1:, 2] - ref[:-1, 2]), jnp.cos(ref[1:, 2] - ref[:-1, 2]))
+    ds = jnp.maximum(jnp.hypot(ref[1:, 0] - ref[:-1, 0], ref[1:, 1] - ref[:-1, 1]), 1e-3)
+    ff_steer = jnp.arctan(cfg.WB * dyaw / ds)
+    blend = jnp.exp(-jnp.arange(cfg.H) * cfg.DT / 0.3)
+    steer = jnp.clip(blend * pp_steer + (1.0 - blend) * ff_steer, cfg.MIN_STEER, cfg.MAX_STEER)
+    accel = jnp.clip((ref[1:, 3] - ref[:-1, 3]) / cfg.DT, cfg.MIN_ACCEL, cfg.MAX_ACCEL)
+    return jnp.column_stack((accel, steer))
 
-    U_std is the adapted std, small while the car follows the route. The first
-    explore_count samples are escape candidates, used only when the plan runs into
-    an obstacle: they are drawn with the full cfg.U_STD, and the very first one is
-    full braking, so a way to stop is always among them.
-    """
+
+def escape_seed(U_route, bias, cfg):
+    """Route seed biased by `bias` rad over the initial actionable swerve window."""
+    swerve_steps = min(max(cfg.H - cfg.steering_delay_steps, 1), max(1, int(round(0.5 / cfg.DT))))
+    active = jnp.arange(cfg.H) < swerve_steps
+    steer = jnp.clip(U_route[:, 1] + jnp.where(active, bias, 0.0), cfg.MIN_STEER, cfg.MAX_STEER)
+    return U_route.at[:, 1].set(steer)
+
+
+def correlated_uniform_samples(key, mean, std, cfg):
+    """Draw AR(1)-correlated samples (T, H, NU) around `mean` with spread `std` inside bounds."""
     lower = jnp.array((cfg.MIN_ACCEL, cfg.MIN_STEER))
     upper = jnp.array((cfg.MAX_ACCEL, cfg.MAX_STEER))
     eps = jax.random.normal(key, (cfg.H, cfg.T, cfg.NU))
@@ -332,13 +361,38 @@ def sample_controls(key, U, U_std, cfg):
 
     _, z = jax.lax.scan(ar1, eps[0], eps[1:], unroll=4)
     z = jnp.concatenate((eps[:1], z), axis=0).transpose(1, 0, 2)
-    explore = jnp.arange(cfg.T)[:, None, None] < explore_count(cfg)
-    std = jnp.where(explore, jnp.array(cfg.U_STD), U_std)
-    lo = jnp.maximum(lower, U - jnp.sqrt(3.0) * std)
-    hi = jnp.minimum(upper, U + jnp.sqrt(3.0) * std)
-    samples = lo + jax.scipy.stats.norm.cdf(z) * (hi - lo)
-    samples = samples.at[-1].set(U)  # keep the current plan as a candidate
-    if explore_count(cfg):
+    lo = jnp.maximum(lower, mean - jnp.sqrt(3.0) * std)
+    hi = jnp.minimum(upper, mean + jnp.sqrt(3.0) * std)
+    return lo + jax.scipy.stats.norm.cdf(z) * (hi - lo)
+
+
+def sample_controls(key, U, U_std, cfg, U_route=None):
+    """Multi-modal sequences (T, H, NU): left/right escape priors, route prior, and exploit.
+
+    Left, right, and route-prior partitions use full cfg.U_STD around their seeds; exploit
+    uses adapted U_std around U. Sample 0 is full emergency braking (MIN_ACCEL) when T >= 2
+    and the last sample keeps U unchanged.
+    """
+    if U_route is None:
+        U_route = jnp.zeros_like(U)
+    t_left, t_right, t_route, _ = sample_partition(cfg)
+    idx = jnp.arange(cfg.T)
+    is_left = idx < t_left
+    is_right = (idx >= t_left) & (idx < t_left + t_right)
+    is_route = (idx >= t_left + t_right) & (idx < t_left + t_right + t_route)
+    is_exploit = idx >= (t_left + t_right + t_route)
+
+    u_left = escape_seed(U_route, cfg.SIDE_BIAS_STEER, cfg)
+    u_right = escape_seed(U_route, -cfg.SIDE_BIAS_STEER, cfg)
+    mean = jnp.where(
+        is_exploit[:, None, None], U,
+        jnp.where(is_route[:, None, None], U_route,
+                  jnp.where(is_left[:, None, None], u_left, u_right)),
+    )
+    std = jnp.where(is_exploit[:, None, None], U_std, jnp.array(cfg.U_STD))
+    samples = correlated_uniform_samples(key, mean, std, cfg)
+    samples = samples.at[-1].set(U)
+    if cfg.T >= 2:
         samples = samples.at[0].set(U.at[:, 0].set(cfg.MIN_ACCEL))
     return samples
 
@@ -413,40 +467,117 @@ def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, opponent=None
     return jnp.where(jnp.any(ahead), braked, U)
 
 
-def reference_side(X, ref):
-    """+1 or -1: the side of the reference each rollout mostly runs on (left +)."""
-    yaw = ref[None, 1:, 2]
-    lateral = (-jnp.sin(yaw) * (X[:, 1:, 0] - ref[None, 1:, 0])
-               + jnp.cos(yaw) * (X[:, 1:, 1] - ref[None, 1:, 1]))
-    return jnp.sign(jnp.mean(lateral, axis=1))
+def obstacle_pass_side(clearances, laterals, distance_cap, fallback_proximity=None):
+    """+1 (left) or -1 (right) at each rollout's obstacle encounter steps.
 
-
-def pass_on_one_side(U, weights, samples, X, S, costs, depths, ref, x0, cfg, grid,
-                     steering_prefix=None, opponent=None):
-    """Keep the weighted mean unless it goes deeper into an obstacle zone than needed.
-
-    depths[k] is how deep sample k goes into an inflated zone (0: it stays clear).
-    With an obstacle on the route, passing left and passing right are equally good,
-    so their weighted average drives straight into it. Then the samples that stay
-    as clear as the best one are kept, the side of the cheapest of them is chosen,
-    and that side is averaged (a single raw sample carries the sampling noise and
-    made the steering dither). When the car is already inside a zone, every sample
-    starts at that depth: the ones that do not go deeper remain, so the car backs
-    out of the margin or stops, and never pushes on toward the obstacle.
-    Returns (controls, weights, whether the side average replaced the mean).
+    Steps within `distance_cap` are weighted toward the tightest clearance; rollouts
+    that remain outside `distance_cap` everywhere evaluate lateral offset at
+    `fallback_proximity` (the encounter steps of the nominal/route plan).
     """
-    least = depths <= jnp.min(depths) + DEPTH_TOLERANCE
-    side = reference_side(X, ref)
-    best = jnp.argmin(jnp.where(least, jnp.sum(costs, axis=1), jnp.inf))
-    one_side = least & (side == side[best])
-    side_weights = mppi_weights(S, cfg, one_side)
-    side_mean = jnp.sum(side_weights[:, :, None] * samples, axis=0)
-    side_depth = plan_depth(side_mean, x0, cfg, grid, steering_prefix, opponent)
-    side_mean = jnp.where(side_depth > depths[best] + DEPTH_TOLERANCE, samples[best], side_mean)
-    use_side = (plan_depth(U, x0, cfg, grid, steering_prefix, opponent)
-                > jnp.min(depths) + DEPTH_TOLERANCE)
-    outputs = (jnp.where(use_side, side_mean, U), jnp.where(use_side, side_weights, weights))
-    return (*outputs, use_side)
+    near = clearances < distance_cap - 1e-4
+    has_near = jnp.any(near, axis=1, keepdims=True)
+    near_logits = jnp.where(has_near, jnp.where(near, -clearances / 0.05, -jnp.inf), 0.0)
+    near_weights = jax.nn.softmax(near_logits, axis=1)
+    if fallback_proximity is None:
+        fallback_proximity = jnp.max(jnp.maximum(distance_cap - clearances, 0.0), axis=0)
+    has_fallback = jnp.any(fallback_proximity > 1e-4)
+    fallback_logits = jnp.where(
+        has_fallback,
+        jnp.where(fallback_proximity > 1e-4, fallback_proximity / 0.05, -jnp.inf),
+        0.0,
+    )
+    fallback_weights = jax.nn.softmax(fallback_logits)[None, :]
+    weights = jnp.where(has_near, near_weights, fallback_weights)
+    encounter_lateral = jnp.sum(weights * laterals, axis=1)
+    return jnp.where(encounter_lateral >= 0.0, 1.0, -1.0)
+
+
+def rollout_score(U, x0, ref, cfg, grid, steering_prefix=None, route=None, opponent=None):
+    """Total cost, maximum obstacle depth, and per-step clearance of one control sequence."""
+    X = simulate(x0, U, cfg, steering_prefix)
+    parts, clearance, _ = evaluate_rollout(X, U, ref, cfg, grid, route, opponent)
+    return jnp.sum(total_cost(parts)), jnp.max(parts['depth']), clearance
+
+
+def mode_candidate(mask, least, samples, S, C, depths, min_depth,
+                   x0, ref, cfg, grid, steering_prefix, route, opponent):
+    """MPPI-weighted plan for one passing side, falling back to its best sample if deeper."""
+    has_samples = jnp.any(mask)
+    safe_mask = jnp.where(has_samples, mask, least)
+    weights = mppi_weights(S, cfg, safe_mask)
+    U_mean = jnp.sum(weights[:, :, None] * samples, axis=0)
+    best = jnp.argmin(jnp.where(safe_mask, jnp.sum(C, axis=1), jnp.inf))
+    J_mean, depth_mean, _ = rollout_score(
+        U_mean, x0, ref, cfg, grid, steering_prefix, route, opponent)
+    use_best = depth_mean > depths[best] + DEPTH_TOLERANCE
+    U_mode = jnp.where(use_best, samples[best], U_mean)
+    J_mode = jnp.where(use_best, jnp.sum(C[best]), J_mean)
+    depth_mode = jnp.where(use_best, depths[best], depth_mean)
+    valid = has_samples & (depth_mode <= min_depth + DEPTH_TOLERANCE)
+    return U_mode, weights, jnp.where(valid, J_mode, jnp.inf), depth_mode, valid
+
+
+def hysteresis_side(committed_side, J_left, valid_left, J_right, valid_right, margin):
+    """Choose left (+1) or right (-1) with hysteresis relative to `committed_side`."""
+    valid_left = jnp.asarray(valid_left, dtype=bool)
+    valid_right = jnp.asarray(valid_right, dtype=bool)
+    side_uncommitted = jnp.where(valid_left & (~valid_right | (J_left <= J_right)),
+                                 jnp.int32(1), jnp.int32(-1))
+    keep_left = valid_left & (~valid_right | (J_right + margin >= J_left))
+    side_from_left = jnp.where(keep_left, jnp.int32(1), jnp.int32(-1))
+    keep_right = valid_right & (~valid_left | (J_left + margin >= J_right))
+    side_from_right = jnp.where(keep_right, jnp.int32(-1), jnp.int32(1))
+    return jnp.where(
+        committed_side > 0, side_from_left,
+        jnp.where(committed_side < 0, side_from_right, side_uncommitted),
+    )
+
+
+def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
+                     committed_side, x0, ref, cfg, grid, steering_prefix=None,
+                     route=None, opponent=None):
+    """Choose between unconstrained MPPI and mode-separated left/right plans with hysteresis.
+
+    Returns (controls, weights, new_committed_side, one_side, reset_std).
+    """
+    min_depth = jnp.min(depths)
+    least = depths <= min_depth + DEPTH_TOLERANCE
+    w_all = mppi_weights(S, cfg, least)
+    U_all = jnp.sum(w_all[:, :, None] * samples, axis=0)
+    _, depth_all, clr_all = rollout_score(
+        U_all, x0, ref, cfg, grid, steering_prefix, route, opponent)
+    _, _, clr_route = rollout_score(
+        U_route, x0, ref, cfg, grid, steering_prefix, route, opponent)
+
+    cap = grid.spec.distance_cap - 1e-4
+    no_obstacle = (jnp.min(clr_all) >= cap) & (jnp.min(clr_route) >= cap)
+    fallback_prox = jnp.maximum(
+        jnp.maximum(grid.spec.distance_cap - clr_route, 0.0),
+        jnp.maximum(grid.spec.distance_cap - clr_all, 0.0),
+    )
+    side = obstacle_pass_side(clearances, laterals, grid.spec.distance_cap, fallback_prox)
+
+    U_left, w_left, J_left, _, valid_left = mode_candidate(
+        least & (side > 0), least, samples, S, C, depths, min_depth,
+        x0, ref, cfg, grid, steering_prefix, route, opponent)
+    U_right, w_right, J_right, _, valid_right = mode_candidate(
+        least & (side < 0), least, samples, S, C, depths, min_depth,
+        x0, ref, cfg, grid, steering_prefix, route, opponent)
+
+    any_valid = valid_left | valid_right
+    chosen = hysteresis_side(
+        committed_side, J_left, valid_left, J_right, valid_right, cfg.MODE_SWITCH_MARGIN)
+    use_mode = (~no_obstacle) & any_valid
+    new_side = jnp.where(use_mode, chosen, jnp.int32(0))
+    use_left = chosen > 0
+    U_out = jnp.where(use_mode, jnp.where(use_left, U_left, U_right), U_all)
+    w_out = jnp.where(use_mode, jnp.where(use_left, w_left, w_right), w_all)
+
+    colliding_mean = depth_all > min_depth + DEPTH_TOLERANCE
+    one_side = use_mode & colliding_mean
+    switched = (new_side != 0) & (new_side != committed_side) & (
+        (committed_side != 0) | colliding_mean)
+    return U_out, w_out, new_side, one_side, switched
 
 
 def applied_acceleration(U, x0, cfg, steering_prefix=None):
@@ -466,28 +597,26 @@ class MPPIUpdate(NamedTuple):
     std: jax.Array             # new sampling std (H, NU)
     trajectories: jax.Array    # sampled rollouts (T, H+1, NX)
     weights: jax.Array         # (T, H)
-    one_side: jax.Array        # True when pass_on_one_side replaced the weighted mean
+    one_side: jax.Array        # True when mode selection replaced a colliding unconstrained mean
+    committed_side: jax.Array  # -1 (right), 0 (none), +1 (left)
     top_paths: TopPaths | None = None
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False, route=None, opponent=None):
-    """Sample around U, roll out, weight by cost-to-go, average.
-
-    The average is over the samples around the current plan only. If it runs into an
-    obstacle, pass_on_one_side picks among all samples, the escape candidates included.
-    """
-    samples = sample_controls(key, U, U_std, cfg)
+                export_top_paths=False, route=None, opponent=None, committed_side=0):
+    """Multi-modal sample, roll out, weight by cost-to-go, select mode with hysteresis."""
+    U_route = route_prior_controls(x0, ref, cfg)
+    samples = sample_controls(key, U, U_std, cfg, U_route)
     X = rollout(x0, samples, cfg, steering_prefix)
-    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None, None))(
+    parts, clearances, laterals = jax.vmap(
+        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None))(
         X, samples, ref, cfg, grid, route, opponent)
     C = total_cost(parts)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
-    weights = mppi_weights(S, cfg, jnp.arange(cfg.T) >= explore_count(cfg))
-    U_new = jnp.sum(weights[:, :, None] * samples, axis=0)
-    U_new, weights, one_side = pass_on_one_side(
-        U_new, weights, samples, X, S, C, jnp.max(parts['depth'], axis=1), ref, x0, cfg, grid,
-        steering_prefix, opponent)
+    U_new, weights, new_side, one_side, reset_std = select_best_mode(
+        samples, clearances, laterals, S, C, jnp.max(parts['depth'], axis=1),
+        U_route, jnp.asarray(committed_side, dtype=jnp.int32),
+        x0, ref, cfg, grid, steering_prefix, route, opponent)
     U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix, opponent)
 
     std = U_std
@@ -496,9 +625,11 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
         variance = jnp.sum(weights[:, :, None] * (samples - U_new) ** 2, axis=0)
         std = (1.0 - cfg.COV_ALPHA) * U_std + cfg.COV_ALPHA * jnp.sqrt(variance)
         std = jnp.clip(std, jnp.array(cfg.U_STD_MIN), jnp.array(cfg.U_STD))
+    full_std = jnp.broadcast_to(jnp.array(cfg.U_STD, dtype=std.dtype), std.shape)
+    std = jnp.where(reset_std, full_std, std)
     top = select_top_paths(X, C, parts) if export_top_paths else None
     U_new = applied_acceleration(U_new, x0, cfg, steering_prefix)
-    return MPPIUpdate(U_new, std, X, weights, one_side, top)
+    return MPPIUpdate(U_new, std, X, weights, one_side, new_side, top)
 
 
 # ---------------------------------------------------------------- control step
@@ -507,6 +638,7 @@ class ControllerState(NamedTuple):
     key: jax.Array
     U: jax.Array
     U_std: jax.Array
+    committed_side: jax.Array
 
 
 class ControlObservation(NamedTuple):
@@ -608,7 +740,9 @@ def prepare_warm_start(state, observation, cfg):
     U = shift_sequence(U, observation.elapsed, U[-1], cfg.DT)
     U_std = jnp.where(observation.reset, initial_std, state.U_std)
     U_std = shift_sequence(U_std, observation.elapsed, initial_std[0], cfg.DT)
-    return ControllerState(state.key, U, U_std)
+    committed_side = jnp.where(
+        observation.reset, jnp.int32(0), jnp.asarray(state.committed_side, dtype=jnp.int32))
+    return ControllerState(state.key, U, U_std, committed_side)
 
 
 ROUTE_POINTS = 128   # race mode: route points the rollouts are measured against
@@ -663,12 +797,14 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
                 else predict_opponent(observation.opponent, course, cfg))
     update = mppi_update(sample_key, state.U, state.U_std, x0, reference, cfg, grid,
                          steering_prefix=observation.steering_prefix,
-                         export_top_paths=export_top_paths, route=route, opponent=opponent)
+                         export_top_paths=export_top_paths, route=route, opponent=opponent,
+                         committed_side=state.committed_side)
     path_xy = None
     if export_path:
         path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]
-    return ControlResult(ControllerState(key, update.controls, update.std), grid,
-                         update.controls[0], path_xy, update.one_side, update.top_paths, reference)
+    return ControlResult(ControllerState(key, update.controls, update.std, update.committed_side),
+                         grid, update.controls[0], path_xy, update.one_side,
+                         update.top_paths, reference)
 
 
 # ---------------------------------------------------------------- one transfer in, one out
@@ -881,6 +1017,7 @@ class MPPI(Node):
             jnp.zeros((self.config.H, self.config.NU)),
             jnp.broadcast_to(
                 jnp.array(self.config.U_STD), (self.config.H, self.config.NU)),
+            jnp.int32(0),
         )
         self.last_stamp = None
         self.last_x0 = None
