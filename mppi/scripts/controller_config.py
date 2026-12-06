@@ -69,6 +69,10 @@ class MPPIConfig:
     OPPONENT_FRONT: float = 0.45  # ahead of its rear axle
     OPPONENT_REAR: float = 0.12  # behind it
     OPPONENT_HALF_WIDTH: float = 0.15
+    # Static /map EDT + 2D [x, y, vx, vy] dynamic obstacle tracker:
+    DYNAMIC_OBSTACLES: bool = False
+    TRACKER_VEL_UNCERTAINTY: float = 0.25  # [m/s per s] radius expansion for moving tracks
+    TRACKER_MAX_RADIUS_GROWTH: float = 0.25  # [m] cap on uncertainty growth over horizon
     MIN_STEER: float = -0.35  # [rad]
     MAX_STEER: float = 0.35  # [rad]
     MIN_ACCEL: float = -2.5  # [m/s^2]
@@ -109,6 +113,9 @@ class MPPIConfig:
             raise ValueError('stop_margin must be finite and nonnegative')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
+        for name in ('TRACKER_VEL_UNCERTAINTY', 'TRACKER_MAX_RADIUS_GROWTH'):
+            if not math.isfinite(getattr(self, name)) or getattr(self, name) < 0:
+                raise ValueError(f'{name.lower()} must be finite and nonnegative')
         for name in ('OPPONENT_FRONT', 'OPPONENT_REAR', 'OPPONENT_HALF_WIDTH'):
             if not math.isfinite(getattr(self, name)) or getattr(self, name) <= 0:
                 raise ValueError(f'{name.lower()} must be finite and positive')

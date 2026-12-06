@@ -25,11 +25,13 @@ from std_msgs.msg import Float32
 from visualization_msgs.msg import Marker
 
 from controller_config import MPPIConfig
+from dynamic_tracker import K_MAX
 import occupancy_grid as og
 from opponent_tracker import OpponentTracker
 from quintic_spline import (QuinticSpline, evaluate_pose, fit_quintic_spline, project_onto_spline,
                             sample_quintic_reference)
 from selected_path_publisher import PathPublisherProcess, PUBLISH_PERIOD
+from static_map import StaticMap
 from utils import shift_sequence
 
 
@@ -189,6 +191,60 @@ def distance_to_body(points, poses, cfg):
     return jnp.hypot(beyond_ends, beside)
 
 
+class PredictedObstacles(NamedTuple):
+    """Constant-velocity dynamic obstacle rollout predictions over steps 1..H."""
+    pos: jax.Array     # (K_MAX, H, 2) predicted centers [m]
+    vel: jax.Array     # (K_MAX, 2) velocities [vx, vy]
+    r_eff: jax.Array   # (K_MAX, H) uncertainty-expanded radii [m]
+    active: jax.Array  # (K_MAX,) boolean validity mask
+
+
+def predict_dynamic_obstacles(obstacles, cfg) -> PredictedObstacles:
+    """Propagate (K_MAX, 5) [x, y, vx, vy, radius] obstacles over rollout steps 1..H."""
+    obs = jnp.asarray(obstacles, dtype=jnp.float32)
+    pos0 = obs[:, :2]
+    vel = obs[:, 2:4]
+    radius = obs[:, 4]
+    time_steps = cfg.DT * jnp.arange(1, cfg.H + 1, dtype=jnp.float32)
+    pos = pos0[:, None, :] + vel[:, None, :] * time_steps[None, :, None]
+    moving = (vel[:, 0] ** 2 + vel[:, 1] ** 2) > 1e-8
+    growth = jnp.where(
+        moving[:, None],
+        jnp.minimum(cfg.TRACKER_VEL_UNCERTAINTY * time_steps[None, :], cfg.TRACKER_MAX_RADIUS_GROWTH),
+        0.0,
+    )
+    r_eff = radius[:, None] + growth
+    active = (radius > 0.0) & (jnp.abs(pos0[:, 0]) < 0.5 * FAR_AWAY) & (jnp.abs(pos0[:, 1]) < 0.5 * FAR_AWAY)
+    return PredictedObstacles(pos, vel, r_eff, active)
+
+
+def _as_predicted_obstacles(dynamic_obstacles, cfg):
+    if dynamic_obstacles is None or isinstance(dynamic_obstacles, PredictedObstacles):
+        return dynamic_obstacles
+    return predict_dynamic_obstacles(dynamic_obstacles, cfg)
+
+
+def _dynamic_distances(states, predicted, cfg):
+    """Signed clearance (K_MAX, H) from rear axle and front pose point to predicted circles."""
+    rear = states[:, :2]
+    front = pose_ahead(states, cfg.REAR_AXLE_TO_POSE)[:, :2]
+    dr = rear[None, :, :] - predicted.pos
+    df = front[None, :, :] - predicted.pos
+    d_rear = jnp.sqrt(dr[..., 0] ** 2 + dr[..., 1] ** 2 + 1e-12)
+    d_front = jnp.sqrt(df[..., 0] ** 2 + df[..., 1] ** 2 + 1e-12)
+    clr = jnp.minimum(d_rear, d_front) - predicted.r_eff
+    return jnp.where(predicted.active[:, None], clr, jnp.inf)
+
+
+def static_clearance_along(states, grid, cfg):
+    """Clearance (H,) against either a world-frame StaticMap or a local OccupancyGrid."""
+    if isinstance(grid, StaticMap):
+        rear_clr = grid.clearance(states[:, :2])
+        front_clr = grid.clearance(pose_ahead(states, cfg.REAR_AXLE_TO_POSE)[:, :2])
+        return jnp.minimum(rear_clr, front_clr)
+    return grid.clearance(trajectory_to_grid_frame(states, grid, cfg))
+
+
 def distance_to_opponent(states, poses, cfg):
     """Distance from the car to the opponent's body at each step (H,).
 
@@ -200,13 +256,16 @@ def distance_to_opponent(states, poses, cfg):
         distance_to_body(states[:, :2], poses, cfg))
 
 
-def clearance_along(states, grid, cfg, opponent_poses=None):
+def clearance_along(states, grid, cfg, opponent_poses=None, dynamic_obstacles=None):
     """Distance to the nearest obstacle at each rollout state (H,), capped at the
-    grid's distance_cap: scan hits and, when given, the opponent's body at the same steps."""
-    clearance = grid.clearance(trajectory_to_grid_frame(states, grid, cfg))
-    if opponent_poses is None:
-        return clearance
-    return jnp.minimum(clearance, distance_to_opponent(states, opponent_poses, cfg))
+    map's distance_cap: static map / scan grid, optional opponent, and dynamic obstacles."""
+    clearance = static_clearance_along(states, grid, cfg)
+    if opponent_poses is not None:
+        clearance = jnp.minimum(clearance, distance_to_opponent(states, opponent_poses, cfg))
+    predicted = _as_predicted_obstacles(dynamic_obstacles, cfg)
+    if predicted is not None:
+        clearance = jnp.minimum(clearance, jnp.min(_dynamic_distances(states, predicted, cfg), axis=0))
+    return clearance
 
 
 def expected_poses(opponent):
@@ -240,7 +299,7 @@ def steering_grip_speed(delta, cfg):
     return jnp.sqrt(a_lat * cfg.WB / jnp.maximum(jnp.abs(jnp.tan(delta)) - lost_to_understeer, 1e-3))
 
 
-def evaluate_rollout(X, U, ref, cfg, grid, route=None, opponent=None):
+def evaluate_rollout(X, U, ref, cfg, grid, route=None, opponent=None, dynamic_obstacles=None):
     """Per-step cost terms, raw clearance, and signed lateral offset for one rollout."""
     q_lateral, q_yaw, q_speed = cfg.Q
     grip_speed = steering_grip_speed(U[:, 1], cfg)
@@ -266,7 +325,7 @@ def evaluate_rollout(X, U, ref, cfg, grid, route=None, opponent=None):
     local_traj = trajectory_to_car_frame(X[1:], X[0, 0], X[0, 1], X[0, 2])
     local_xy = jnp.concatenate((jnp.zeros((1, 2)), local_traj[:, :2]), axis=0)
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(local_xy, axis=0), axis=1))
-    clearance = clearance_along(X[1:], grid, cfg, expected_poses(opponent))
+    clearance = clearance_along(X[1:], grid, cfg, expected_poses(opponent), dynamic_obstacles)
     depth = jnp.maximum(grid.spec.inflation_radius - clearance, 0.0)
     blocked = clearance < grid.spec.inflation_radius
     obstacle = cfg.OBSTACLE_WEIGHT * jnp.where(blocked, 10.0 / (1.0 + path_dist) * (1.0 + 20.0 * depth), 0.0)
@@ -279,14 +338,14 @@ def evaluate_rollout(X, U, ref, cfg, grid, route=None, opponent=None):
     return parts, clearance, lateral
 
 
-def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
+def cost_components(X, U, ref, cfg, grid, route=None, opponent=None, dynamic_obstacles=None):
     """Per-step cost terms of one rollout X (H+1, NX) against the reference.
 
     route (race mode, see route_ahead): errors to the nearest route point instead of
     the time-indexed reference, and the speed target is as fast as the grip allows.
     opponent (see predict_opponent): its body counts as an obstacle like a scan hit.
     """
-    return evaluate_rollout(X, U, ref, cfg, grid, route, opponent)[0]
+    return evaluate_rollout(X, U, ref, cfg, grid, route, opponent, dynamic_obstacles)[0]
 
 
 def total_cost(parts):
@@ -408,34 +467,50 @@ def mppi_weights(S, cfg, mask=None):
 DEPTH_TOLERANCE = 0.02  # [m] depths this close count as equal (the grid has 5 cm cells)
 
 
-def plan_depth(U, x0, cfg, grid, steering_prefix=None, opponent=None):
+def plan_depth(U, x0, cfg, grid, steering_prefix=None, opponent=None, dynamic_obstacles=None):
     """How deep the rollout of U goes into an inflated obstacle zone [m]; 0 if it stays clear."""
     nominal = simulate(x0, U, cfg, steering_prefix)
-    clearance = clearance_along(nominal[1:], grid, cfg, expected_poses(opponent))
+    clearance = clearance_along(nominal[1:], grid, cfg, expected_poses(opponent), dynamic_obstacles)
     return jnp.max(jnp.maximum(grid.spec.inflation_radius - clearance, 0.0))
 
 
-def plan_collides(U, x0, cfg, grid, steering_prefix=None, opponent=None):
+def plan_collides(U, x0, cfg, grid, steering_prefix=None, opponent=None, dynamic_obstacles=None):
     """Whether the rollout of U enters an inflated obstacle zone."""
-    return plan_depth(U, x0, cfg, grid, steering_prefix, opponent) > 0
+    return plan_depth(U, x0, cfg, grid, steering_prefix, opponent, dynamic_obstacles) > 0
 
 
 CONTACT = 0.16   # [m] half the car width: an obstacle this close to the path is touched
 
 
-def touched_obstacle_motion(nominal, step, grid, cfg, opponent):
+def touched_obstacle_motion(nominal, step, grid, cfg, opponent, dynamic_obstacles=None):
     """(speed along the plan now, distance driven until `step`) of the obstacle the
-    plan touches at `step`: the opponent's if only it is touched there, 0 for a scan hit."""
-    if opponent is None:
+    plan touches at `step`: opponent/dynamic obstacle if touched there, 0 for static wall/scan."""
+    if opponent is None and dynamic_obstacles is None:
         return 0.0, 0.0
     state = nominal[1:][step][None]
-    scan_hit = clearance_along(state, grid, cfg)[0] < CONTACT
-    along = opponent.speed * jnp.cos(opponent.braking_poses[step, 2] - state[0, 2])
-    return (jnp.where(scan_hit, 0.0, jnp.maximum(along, 0.0)),
-            jnp.where(scan_hit, 0.0, opponent.braking_travel[step]))
+    static_hit = static_clearance_along(state, grid, cfg)[0] < CONTACT
+    obs_speed = jnp.float32(0.0)
+    obs_travel = jnp.float32(0.0)
+    if opponent is not None:
+        along = opponent.speed * jnp.cos(opponent.braking_poses[step, 2] - state[0, 2])
+        opp_hit = distance_to_opponent(state, opponent.braking_poses[step][None], cfg)[0] < CONTACT
+        obs_speed = jnp.where(opp_hit, jnp.maximum(along, 0.0), obs_speed)
+        obs_travel = jnp.where(opp_hit, opponent.braking_travel[step], obs_travel)
+    if dynamic_obstacles is not None:
+        dists = _dynamic_distances(nominal[1:], dynamic_obstacles, cfg)[:, step]
+        nearest_k = jnp.argmin(dists)
+        dyn_hit = dists[nearest_k] < CONTACT
+        vel = dynamic_obstacles.vel[nearest_k]
+        along_dyn = jnp.maximum(
+            vel[0] * jnp.cos(state[0, 2]) + vel[1] * jnp.sin(state[0, 2]), 0.0)
+        dyn_travel = along_dyn * (step + 1) * cfg.DT
+        obs_speed = jnp.where(dyn_hit, along_dyn, obs_speed)
+        obs_travel = jnp.where(dyn_hit, dyn_travel, obs_travel)
+    return jnp.where(static_hit, 0.0, obs_speed), jnp.where(static_hit, 0.0, obs_travel)
 
 
-def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, opponent=None):
+def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, opponent=None,
+                           dynamic_obstacles=None):
     """Limit the speed when the plan runs into an obstacle ahead.
 
     Contact means the plan's path comes closer than half the car width (CONTACT) to
@@ -450,15 +525,17 @@ def brake_before_collision(U, x0, cfg, grid, steering_prefix=None, opponent=None
     contact less what the opponent drives until then, and the limit allows for the
     speed the opponent has (a standing obstacle: the same rule with speed 0).
     """
+    predicted = _as_predicted_obstacles(dynamic_obstacles, cfg)
     nominal = simulate(x0, U, cfg, steering_prefix)
     local = trajectory_to_car_frame(nominal[1:], x0[0], x0[1], x0[2])
     braking_poses = None if opponent is None else opponent.braking_poses
-    touching = clearance_along(nominal[1:], grid, cfg, braking_poses) < CONTACT
+    touching = clearance_along(nominal[1:], grid, cfg, braking_poses, predicted) < CONTACT
     ahead = touching & (jnp.cumsum(~touching) > 0)     # after the first step out of contact
     xy = jnp.concatenate((jnp.zeros((1, 2)), local[:, :2]), axis=0)
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(xy, axis=0), axis=1))
     contact = jnp.argmax(ahead)
-    obstacle_speed, obstacle_travel = touched_obstacle_motion(nominal, contact, grid, cfg, opponent)
+    obstacle_speed, obstacle_travel = touched_obstacle_motion(
+        nominal, contact, grid, cfg, opponent, predicted)
     reaction = x0[3] * cfg.STEERING_DELAY_S
     room = jnp.maximum(path_dist[contact] - obstacle_travel - cfg.STOP_MARGIN - reaction, 0.0)
     speed_limit = jnp.sqrt(obstacle_speed ** 2 + 2.0 * -cfg.MIN_ACCEL * room)
@@ -492,12 +569,13 @@ def obstacle_pass_side(clearances, laterals, distance_cap, fallback_proximity=No
     return jnp.where(encounter_lateral >= 0.0, 1.0, -1.0)
 
 
-def rollout_scores(U_batch, x0, ref, cfg, grid, steering_prefix=None, route=None, opponent=None):
+def rollout_scores(U_batch, x0, ref, cfg, grid, steering_prefix=None, route=None, opponent=None,
+                   dynamic_obstacles=None):
     """Total cost, maximum obstacle depth, and per-step clearance for a batch (B, H, NU)."""
     X = rollout(x0, U_batch, cfg, steering_prefix)
     parts, clearances, _ = jax.vmap(
-        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None))(
-        X, U_batch, ref, cfg, grid, route, opponent)
+        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None, None))(
+        X, U_batch, ref, cfg, grid, route, opponent, dynamic_obstacles)
     return jnp.sum(total_cost(parts), axis=1), jnp.max(parts['depth'], axis=1), clearances
 
 
@@ -561,7 +639,7 @@ def hysteresis_side(committed_side, J_left, valid_left, J_right, valid_right, ma
 
 def select_best_mode(samples, clearances, laterals, S, C, depths,
                      committed_side, x0, ref, cfg, grid, steering_prefix=None,
-                     route=None, opponent=None):
+                     route=None, opponent=None, dynamic_obstacles=None):
     """Choose between unconstrained MPPI and mode-separated left/right plans with hysteresis.
 
     Evaluates `U_all` to locate obstacle encounters, then batches left and right mode
@@ -573,7 +651,7 @@ def select_best_mode(samples, clearances, laterals, S, C, depths,
     w_all = mppi_weights(S, cfg, least)
     U_all = jnp.sum(w_all[:, :, None] * samples, axis=0)
     _, depths_all, clrs_all = rollout_scores(
-        U_all[None], x0, ref, cfg, grid, steering_prefix, route, opponent)
+        U_all[None], x0, ref, cfg, grid, steering_prefix, route, opponent, dynamic_obstacles)
     depth_all, clr_all = depths_all[0], clrs_all[0]
 
     cap = grid.spec.distance_cap - 1e-4
@@ -586,7 +664,7 @@ def select_best_mode(samples, clearances, laterals, S, C, depths,
     U_r_mean, w_right, best_r, has_r = mode_mean(least & (side < 0), least, samples, S, C, cfg)
     J_modes, depths_modes, clrs_modes = rollout_scores(
         jnp.stack((U_l_mean, U_r_mean)),
-        x0, ref, cfg, grid, steering_prefix, route, opponent)
+        x0, ref, cfg, grid, steering_prefix, route, opponent, dynamic_obstacles)
 
     U_left, J_left, clr_left, valid_left = resolve_mode(
         U_l_mean, best_l, has_l, J_modes[0], depths_modes[0], clrs_modes[0],
@@ -639,21 +717,24 @@ class MPPIUpdate(NamedTuple):
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False, route=None, opponent=None, committed_side=0):
+                export_top_paths=False, route=None, opponent=None, committed_side=0,
+                dynamic_obstacles=None):
     """Multi-modal sample, roll out, weight by cost-to-go, select mode with hysteresis."""
+    predicted = _as_predicted_obstacles(dynamic_obstacles, cfg)
     U_route = route_prior_controls(x0, ref, cfg)
     samples = sample_controls(key, U, U_std, cfg, U_route)
     X = rollout(x0, samples, cfg, steering_prefix)
     parts, clearances, laterals = jax.vmap(
-        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None))(
-        X, samples, ref, cfg, grid, route, opponent)
+        evaluate_rollout, in_axes=(0, 0, None, None, None, None, None, None))(
+        X, samples, ref, cfg, grid, route, opponent, predicted)
     C = total_cost(parts)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
     U_new, weights, new_side, one_side, diagnostics = select_best_mode(
         samples, clearances, laterals, S, C, jnp.max(parts['depth'], axis=1),
         jnp.asarray(committed_side, dtype=jnp.int32),
-        x0, ref, cfg, grid, steering_prefix, route, opponent)
-    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix, opponent)
+        x0, ref, cfg, grid, steering_prefix, route, opponent, predicted)
+    U_new = brake_before_collision(
+        U_new, x0, cfg, grid, steering_prefix, opponent, predicted)
 
     std = U_std
     if cfg.COV_UPDATE:
@@ -679,17 +760,18 @@ class ControllerState(NamedTuple):
 
 class ControlObservation(NamedTuple):
     x0: jax.Array
-    ranges: jax.Array
+    ranges: jax.Array | None
     elapsed: jax.Array
     reset: jax.Array
     steering_prefix: jax.Array | None = None
     scan_pose: jax.Array | None = None  # pose the scan was taken at; default x0
     opponent: jax.Array | None = None   # [x, y, speed, tracked] of the other car's rear axle now
+    dynamic_obstacles: jax.Array | None = None  # (K_MAX, 5) [x, y, vx, vy, radius] now
 
 
 class ControlResult(NamedTuple):
     state: ControllerState
-    grid: og.OccupancyGrid
+    grid: og.OccupancyGrid | StaticMap
     action: jax.Array
     path_xy: jax.Array | None
     one_side: jax.Array
@@ -824,18 +906,22 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
     """
     state = prepare_warm_start(state, observation, cfg)
     measured = jnp.asarray(observation.x0)
-    scan_pose = measured[:3] if observation.scan_pose is None else observation.scan_pose
-    grid = grid.from_scan(observation.ranges, scan_pose)
+    if not isinstance(grid, StaticMap):
+        scan_pose = measured[:3] if observation.scan_pose is None else observation.scan_pose
+        grid = grid.from_scan(observation.ranges, scan_pose)
     x0 = pose_ahead(measured, -cfg.REAR_AXLE_TO_POSE)
     reference = build_reference(x0, course, cfg)
     key, sample_key = jax.random.split(state.key)
     route = route_ahead(x0, course, cfg) if cfg.RACE_MODE else None
     opponent = (None if observation.opponent is None
                 else predict_opponent(observation.opponent, course, cfg))
+    dynamic_obstacles = (None if observation.dynamic_obstacles is None
+                         else predict_dynamic_obstacles(observation.dynamic_obstacles, cfg))
     update = mppi_update(sample_key, state.U, state.U_std, x0, reference, cfg, grid,
                          steering_prefix=observation.steering_prefix,
                          export_top_paths=export_top_paths, route=route, opponent=opponent,
-                         committed_side=state.committed_side)
+                         committed_side=state.committed_side,
+                         dynamic_obstacles=dynamic_obstacles)
     path_xy = None
     if export_path:
         path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]
@@ -851,8 +937,11 @@ def pack_observation(observation):
     scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
     prefix = () if observation.steering_prefix is None else observation.steering_prefix
     opponent = () if observation.opponent is None else observation.opponent
+    dynamic = (() if observation.dynamic_obstacles is None
+               else np.asarray(observation.dynamic_obstacles, dtype=np.float32).ravel())
+    ranges = () if observation.ranges is None else observation.ranges
     return np.concatenate((observation.x0, (observation.elapsed, observation.reset), prefix,
-                           scan_pose, opponent, observation.ranges)).astype(np.float32)
+                           scan_pose, opponent, dynamic, ranges)).astype(np.float32)
 
 
 def unpack_observation(packed, cfg):
@@ -860,11 +949,13 @@ def unpack_observation(packed, cfg):
     flags, prefix = cfg.NX, cfg.NX + 2
     scan_pose = prefix + cfg.steering_delay_steps
     opponent = scan_pose + 3
-    ranges = opponent + (4 if cfg.OPPONENT_AVOIDANCE else 0)
+    dynamic = opponent + (4 if cfg.OPPONENT_AVOIDANCE else 0)
+    ranges = dynamic + (K_MAX * 5 if cfg.DYNAMIC_OBSTACLES else 0)
     return ControlObservation(
         packed[:cfg.NX], packed[ranges:], packed[flags], packed[flags + 1] > 0.5,
         packed[prefix:scan_pose] if cfg.steering_delay_steps else None, packed[scan_pose:opponent],
-        packed[opponent:ranges] if cfg.OPPONENT_AVOIDANCE else None)
+        packed[opponent:dynamic] if cfg.OPPONENT_AVOIDANCE else None,
+        packed[dynamic:ranges].reshape(K_MAX, 5) if cfg.DYNAMIC_OBSTACLES else None)
 
 
 @partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
