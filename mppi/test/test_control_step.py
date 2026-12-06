@@ -54,24 +54,27 @@ class ControlStepTest(unittest.TestCase):
         self.state = controller.ControllerState(
             jax.random.PRNGKey(7),
             jnp.full((self.cfg.H, self.cfg.NU), 0.05),
-            jnp.broadcast_to(jnp.array(self.cfg.U_STD), (self.cfg.H, self.cfg.NU)))
+            jnp.broadcast_to(jnp.array(self.cfg.U_STD), (self.cfg.H, self.cfg.NU)),
+            jnp.int32(0))
         self.observation = controller.ControlObservation(
             jnp.array([0., 0., 0.1, 1.]), jnp.full((21,), 3.),
             jnp.float32(0.017), jnp.bool_(False))
 
     def legacy_step(self, state, obs, cfg):
         # The control step composed by hand from its parts.
-        U, std = state.U, state.U_std
+        U, std, committed_side = state.U, state.U_std, state.committed_side
         if bool(obs.reset):
             U = jnp.zeros_like(U)
             std = jnp.broadcast_to(jnp.array(cfg.U_STD), std.shape)
+            committed_side = jnp.int32(0)
         U = controller.shift_sequence(U, obs.elapsed, U[-1], cfg.DT)
         std = controller.shift_sequence(std, obs.elapsed, jnp.array(cfg.U_STD), cfg.DT)
         grid = self.grid.from_scan(obs.ranges, obs.x0[:3])
         ref = controller.build_reference(obs.x0, self.course, cfg)
         key, subkey = jax.random.split(state.key)
-        update = controller.mppi_update(subkey, U, std, obs.x0, ref, cfg, grid)
-        return controller.ControllerState(key, update.controls, update.std), grid
+        update = controller.mppi_update(
+            subkey, U, std, obs.x0, ref, cfg, grid, committed_side=committed_side)
+        return controller.ControllerState(key, update.controls, update.std, update.committed_side), grid
 
     def test_parity_and_visualization(self):
         for covariance in (False, True):

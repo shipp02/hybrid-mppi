@@ -237,7 +237,8 @@ def main():
     grid = c.og.OccupancyGrid.create(width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
                                      inflation_radius=inflation, distance_cap=inflation + clearance_range)
     state = c.ControllerState(jax.random.PRNGKey(a.seed), jnp.zeros((cfg.H, cfg.NU)),
-                              jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))
+                              jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)),
+                              jnp.int32(0))
     nd = cfg.steering_delay_steps
     sent = c.SentSteeringHistory(nd, cfg.DT)
     period = cfg.control_period

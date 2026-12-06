@@ -42,6 +42,10 @@ mppi_node:
     cov_update: true
     u_std_min: [0.3, 0.03]
     cov_alpha: 0.5
+    exploit_fraction: 0.50
+    route_prior_fraction: 0.20
+    side_bias_steer: 0.25
+    mode_switch_margin: 150.0
 
     # Cost per step: q = [lateral, yaw, speed] weights on the squared error to the reference.
     # The speed weight decides between stopping and driving around an obstacle: stopped,

@@ -102,7 +102,8 @@ def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose
         width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
         inflation_radius=inflation, distance_cap=inflation + clearance_range)
     state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, cfg.NU)),
-                              jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))
+                              jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)),
+                              jnp.int32(0))
     x = np.array([0.0, 0.0, 0.0, speed if start_speed is None else start_speed], np.float32)
     delay = cfg.steering_delay_steps
     noise = np.random.default_rng(seed)

@@ -84,7 +84,8 @@ class QuinticControlStepTest(unittest.TestCase):
         self.course = c.make_course(circle_waypoints())
         self.state = c.ControllerState(
             jax.random.PRNGKey(7), jnp.zeros((self.cfg.H, self.cfg.NU)),
-            jnp.broadcast_to(jnp.array(self.cfg.U_STD), (self.cfg.H, self.cfg.NU)))
+            jnp.broadcast_to(jnp.array(self.cfg.U_STD), (self.cfg.H, self.cfg.NU)),
+            jnp.int32(0))
         self.observation = c.ControlObservation(
             jnp.array([RADIUS, 0., np.pi / 2, 1.]), jnp.full((21,), 3.),
             jnp.float32(0.05), jnp.bool_(False))
