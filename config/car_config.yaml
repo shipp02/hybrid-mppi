@@ -12,7 +12,7 @@ mppi_node:
     raceline_v_min: 1.5         # m/s at speed_ratio 0; match Raceline Studio's v_min
     raceline_v_max: 6.0         # m/s at speed_ratio 1; match Raceline Studio's v_max
     speed_scale: 1.2           # factor on the waypoint speeds; corner grip use grows with its square
-    max_speed: 7.0             # cap on the scaled waypoint speeds and the published speed [m/s]
+    max_speed: 4.0             # cap on the scaled waypoint speeds and the published speed [m/s]
     min_speed: 0.0
     max_speed_lead: 1.0        # speed setpoint may run this far ahead of the measured speed [m/s]
 
