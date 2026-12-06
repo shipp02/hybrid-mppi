@@ -499,6 +499,27 @@ def rollout_score(U, x0, ref, cfg, grid, steering_prefix=None, route=None, oppon
     return jnp.sum(total_cost(parts)), jnp.max(parts['depth']), clearance
 
 
+class ModeDiagnostics(NamedTuple):
+    committed_side: jax.Array   # int32: -1 (right), 0 (none), +1 (left)
+    mode_switch: jax.Array      # bool: +1 <-> -1 side reversal
+    std_reset: jax.Array        # bool: U_std reset to U_STD
+    mode_cost_gap: jax.Array    # float32: J_opposite - J_chosen when both valid, else NaN
+    route_weight: jax.Array     # float32: mean MPPI weight in route-prior partition
+    escape_weight: jax.Array    # float32: mean MPPI weight in left/right escape partitions
+    min_clearance: jax.Array    # float32: min clearance [m] along selected mode rollout
+
+
+def partition_weight_shares(weights, cfg):
+    """Mean MPPI weight shares (route_weight, escape_weight) across the horizon."""
+    t_left, t_right, t_route, _ = sample_partition(cfg)
+    idx = jnp.arange(weights.shape[0])
+    is_escape = idx < (t_left + t_right)
+    is_route = (idx >= t_left + t_right) & (idx < t_left + t_right + t_route)
+    route_w = jnp.mean(jnp.sum(jnp.where(is_route[:, None], weights, 0.0), axis=0))
+    escape_w = jnp.mean(jnp.sum(jnp.where(is_escape[:, None], weights, 0.0), axis=0))
+    return route_w, escape_w
+
+
 def mode_candidate(mask, least, samples, S, C, depths, min_depth,
                    x0, ref, cfg, grid, steering_prefix, route, opponent):
     """MPPI-weighted plan for one passing side, falling back to its best sample if deeper."""
@@ -507,14 +528,15 @@ def mode_candidate(mask, least, samples, S, C, depths, min_depth,
     weights = mppi_weights(S, cfg, safe_mask)
     U_mean = jnp.sum(weights[:, :, None] * samples, axis=0)
     best = jnp.argmin(jnp.where(safe_mask, jnp.sum(C, axis=1), jnp.inf))
-    J_mean, depth_mean, _ = rollout_score(
+    J_mean, depth_mean, clr_mean = rollout_score(
         U_mean, x0, ref, cfg, grid, steering_prefix, route, opponent)
     use_best = depth_mean > depths[best] + DEPTH_TOLERANCE
     U_mode = jnp.where(use_best, samples[best], U_mean)
     J_mode = jnp.where(use_best, jnp.sum(C[best]), J_mean)
     depth_mode = jnp.where(use_best, depths[best], depth_mean)
+    clr_mode = clr_mean  # matches U_mean when safe; best-sample clearance is >= inflation_radius
     valid = has_samples & (depth_mode <= min_depth + DEPTH_TOLERANCE)
-    return U_mode, weights, jnp.where(valid, J_mode, jnp.inf), depth_mode, valid
+    return U_mode, weights, jnp.where(valid, J_mode, jnp.inf), depth_mode, clr_mode, valid
 
 
 def hysteresis_side(committed_side, J_left, valid_left, J_right, valid_right, margin):
@@ -538,7 +560,7 @@ def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
                      route=None, opponent=None):
     """Choose between unconstrained MPPI and mode-separated left/right plans with hysteresis.
 
-    Returns (controls, weights, new_committed_side, one_side, reset_std).
+    Returns (controls, weights, new_committed_side, one_side, diagnostics).
     """
     min_depth = jnp.min(depths)
     least = depths <= min_depth + DEPTH_TOLERANCE
@@ -557,10 +579,10 @@ def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
     )
     side = obstacle_pass_side(clearances, laterals, grid.spec.distance_cap, fallback_prox)
 
-    U_left, w_left, J_left, _, valid_left = mode_candidate(
+    U_left, w_left, J_left, _, clr_left, valid_left = mode_candidate(
         least & (side > 0), least, samples, S, C, depths, min_depth,
         x0, ref, cfg, grid, steering_prefix, route, opponent)
-    U_right, w_right, J_right, _, valid_right = mode_candidate(
+    U_right, w_right, J_right, _, clr_right, valid_right = mode_candidate(
         least & (side < 0), least, samples, S, C, depths, min_depth,
         x0, ref, cfg, grid, steering_prefix, route, opponent)
 
@@ -572,12 +594,19 @@ def select_best_mode(samples, clearances, laterals, S, C, depths, U_route,
     use_left = chosen > 0
     U_out = jnp.where(use_mode, jnp.where(use_left, U_left, U_right), U_all)
     w_out = jnp.where(use_mode, jnp.where(use_left, w_left, w_right), w_all)
+    clr_out = jnp.where(use_mode, jnp.where(use_left, clr_left, clr_right), clr_all)
 
     colliding_mean = depth_all > min_depth + DEPTH_TOLERANCE
     one_side = use_mode & colliding_mean
-    switched = (new_side != 0) & (new_side != committed_side) & (
+    mode_switch = (committed_side != 0) & (new_side != 0) & (new_side != committed_side)
+    std_reset = (new_side != 0) & (new_side != committed_side) & (
         (committed_side != 0) | colliding_mean)
-    return U_out, w_out, new_side, one_side, switched
+    both_valid = use_mode & valid_left & valid_right
+    cost_gap = jnp.where(both_valid, jnp.where(use_left, J_right - J_left, J_left - J_right), jnp.nan)
+    route_w, escape_w = partition_weight_shares(w_out, cfg)
+    diagnostics = ModeDiagnostics(
+        new_side, mode_switch, std_reset, cost_gap, route_w, escape_w, jnp.min(clr_out))
+    return U_out, w_out, new_side, one_side, diagnostics
 
 
 def applied_acceleration(U, x0, cfg, steering_prefix=None):
@@ -600,6 +629,7 @@ class MPPIUpdate(NamedTuple):
     one_side: jax.Array        # True when mode selection replaced a colliding unconstrained mean
     committed_side: jax.Array  # -1 (right), 0 (none), +1 (left)
     top_paths: TopPaths | None = None
+    diagnostics: ModeDiagnostics | None = None
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
@@ -613,7 +643,7 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
         X, samples, ref, cfg, grid, route, opponent)
     C = total_cost(parts)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)  # cost-to-go
-    U_new, weights, new_side, one_side, reset_std = select_best_mode(
+    U_new, weights, new_side, one_side, diagnostics = select_best_mode(
         samples, clearances, laterals, S, C, jnp.max(parts['depth'], axis=1),
         U_route, jnp.asarray(committed_side, dtype=jnp.int32),
         x0, ref, cfg, grid, steering_prefix, route, opponent)
@@ -626,10 +656,10 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
         std = (1.0 - cfg.COV_ALPHA) * U_std + cfg.COV_ALPHA * jnp.sqrt(variance)
         std = jnp.clip(std, jnp.array(cfg.U_STD_MIN), jnp.array(cfg.U_STD))
     full_std = jnp.broadcast_to(jnp.array(cfg.U_STD, dtype=std.dtype), std.shape)
-    std = jnp.where(reset_std, full_std, std)
+    std = jnp.where(diagnostics.std_reset, full_std, std)
     top = select_top_paths(X, C, parts) if export_top_paths else None
     U_new = applied_acceleration(U_new, x0, cfg, steering_prefix)
-    return MPPIUpdate(U_new, std, X, weights, one_side, new_side, top)
+    return MPPIUpdate(U_new, std, X, weights, one_side, new_side, top, diagnostics)
 
 
 # ---------------------------------------------------------------- control step
@@ -659,6 +689,7 @@ class ControlResult(NamedTuple):
     one_side: jax.Array
     top_paths: TopPaths | None = None
     reference: jax.Array | None = None
+    diagnostics: ModeDiagnostics | None = None
 
 
 class Course(NamedTuple):
@@ -804,7 +835,7 @@ def control_step(state, observation, course, grid, cfg, *, export_path=False,
         path_xy = simulate(x0, update.controls, cfg, observation.steering_prefix)[:, :2]
     return ControlResult(ControllerState(key, update.controls, update.std, update.committed_side),
                          grid, update.controls[0], path_xy, update.one_side,
-                         update.top_paths, reference)
+                         update.top_paths, reference, update.diagnostics)
 
 
 # ---------------------------------------------------------------- one transfer in, one out
@@ -838,20 +869,29 @@ def packed_control_step(state, packed, course, grid, cfg, *, export_path=False,
     On the car's GPU every host <-> device transfer takes about 2 ms, whatever its size
     (Jetson Orin Nano, 2026-11-30): six observation arrays in and action, flag and path
     out made a step 19 ms; packed it is 9 ms, of which the computation is about 5.
-    Returns (result, [accel, steer, one_side, path x0, y0, x1, y1, ...]).
+    Returns (result, [accel, steer, one_side, *ModeDiagnostics._fields, path x0, y0, ...]).
     """
     result = control_step(state, unpack_observation(packed, cfg), course, grid, cfg,
                           export_path=export_path, export_top_paths=export_top_paths)
     dtype = result.action.dtype
+    diag = jnp.stack([jnp.asarray(v, dtype) for v in result.diagnostics])
     path = result.path_xy.ravel() if export_path else jnp.zeros(0, dtype)
-    return result, jnp.concatenate((result.action, result.one_side[None].astype(dtype), path))
+    return result, jnp.concatenate((result.action, result.one_side[None].astype(dtype), diag, path))
 
 
 def unpack_readback(readback):
-    """Host side: (action [accel, steer], one_side, path_xy or None)."""
+    """Host side: (action [accel, steer], one_side, path_xy or None, diagnostics dict)."""
     readback = np.asarray(readback)
-    path = readback[3:].reshape(-1, 2)
-    return readback[:2], bool(readback[2] > 0.5), path if len(path) else None
+    names = ModeDiagnostics._fields
+    header = 3 + len(names)
+    diag = {
+        name: (bool(val > 0.5) if name in ('mode_switch', 'std_reset')
+               else int(round(float(val))) if name == 'committed_side'
+               else float(val))
+        for name, val in zip(names, readback[3:header])
+    }
+    path = readback[header:].reshape(-1, 2)
+    return readback[:2], bool(readback[2] > 0.5), path if len(path) else None, diag
 
 
 # ---------------------------------------------------------------- host helpers
@@ -940,9 +980,10 @@ def stamp_age_ms(now_ns, stamp):
 class ControlMetricsPublisher:
     """Publish /mppi/metrics; mode/fallback counters accumulate once per control tick."""
 
-    COUNTERS = ('one_side',)
+    COUNTERS = ('one_side', 'mode_switch', 'std_reset')
+    MODE_VALUES = ('committed_side', 'mode_cost_gap', 'route_weight', 'escape_weight', 'min_clearance')
     NAMES = ('route_speed', 'commanded_speed', 'measured_speed',
-             'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms') + COUNTERS
+             'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms') + MODE_VALUES + COUNTERS
 
     def __init__(self, node):
         self._publishers = {
@@ -950,12 +991,17 @@ class ControlMetricsPublisher:
             for name in self.NAMES}
         self._counts = dict.fromkeys(self.COUNTERS, 0)
 
-    def publish(self, values, one_side):
-        increments = (bool(jax.device_get(one_side)),)
+    def publish(self, values, one_side, mode_switch=False, std_reset=False):
+        increments = (
+            bool(jax.device_get(one_side)),
+            bool(jax.device_get(mode_switch)),
+            bool(jax.device_get(std_reset)),
+        )
         for name, increment in zip(self.COUNTERS, increments):
             self._counts[name] += int(increment)
         for name, value in {**values, **self._counts}.items():
-            self._publishers[name].publish(Float32(data=float(value)))
+            if name in self._publishers:
+                self._publishers[name].publish(Float32(data=float(value)))
 
 
 class SentSteeringHistory:
@@ -1361,13 +1407,13 @@ class MPPI(Node):
             self.control_state, pack_observation(observation), self.course, self.grid,
             self.config, export_path=self.publish_selected_paths_enabled,
             export_top_paths=self.publish_top_paths_enabled)
-        action, one_side, path_xy = unpack_readback(readback)   # the one readback of the tick
+        action, one_side, path_xy, diag = unpack_readback(readback)   # the one readback of the tick
         self._publish_control_result(result, action, path_xy, observation, now)
-        self._publish_metrics(observation, control_start, now, one_side)
+        self._publish_metrics(observation, control_start, now, one_side, diag)
         self._log_control_stats(control_start)
 
-    def _publish_metrics(self, observation, control_start, now, one_side):
-        """Speed tracking and latency of this tick; runs before stats advance the period."""
+    def _publish_metrics(self, observation, control_start, now, one_side, diagnostics):
+        """Speed tracking, latency, and multi-modal diagnostics of this tick."""
         x0 = observation.x0
         last_start = self._last_control_start
         self.metrics.publish({
@@ -1378,7 +1424,12 @@ class MPPI(Node):
             'period_ms': (control_start - last_start) * 1e3 if last_start is not None else float('nan'),
             'odom_age_ms': stamp_age_ms(now.nanoseconds, self._latest_odom_stamp),
             'scan_age_ms': stamp_age_ms(now.nanoseconds, self._latest_scan[6]),
-        }, one_side=one_side)
+            'committed_side': diagnostics['committed_side'],
+            'mode_cost_gap': diagnostics['mode_cost_gap'],
+            'route_weight': diagnostics['route_weight'],
+            'escape_weight': diagnostics['escape_weight'],
+            'min_clearance': diagnostics['min_clearance'],
+        }, one_side=one_side, mode_switch=diagnostics['mode_switch'], std_reset=diagnostics['std_reset'])
 
     def _prepare_control_observation(self, now):
         """Validate sensors and compute host-side timing/reset policy."""

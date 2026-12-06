@@ -38,7 +38,8 @@ from launch_ros.parameter_descriptions import ParameterValue
 OVERRIDE_TYPES = {'track': str, 'max_speed': float, 'speed_scale': float, 'raceline_v_min': float, 'raceline_v_max': float, 'use_cpu': bool}
 METRICS = ('route_speed', 'commanded_speed', 'measured_speed',
            'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms',
-           'one_side')
+           'committed_side', 'mode_cost_gap', 'route_weight', 'escape_weight', 'min_clearance',
+           'one_side', 'mode_switch', 'std_reset')
 RECORDED_TOPICS = [
     '/tf', '/tf_static', '/map', '/scan',
     '/odom', '/pf/pose/odom', '/fusion/pose/odom', '/pf/viz/inferred_pose', '/pf/viz/particles',
