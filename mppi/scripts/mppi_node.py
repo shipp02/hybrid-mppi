@@ -604,9 +604,60 @@ class Course(NamedTuple):
     spline: QuinticSpline
 
 
-def make_course(waypoints):
+def _segment_curvatures(points, closed):
+    """Menger curvature [1/m] at each waypoint."""
+    n = len(points)
+    kappa = np.zeros(n, dtype=np.float64)
+    indices = range(n) if closed else range(1, n - 1)
+    for i in indices:
+        p0, p1, p2 = points[(i - 1) % n], points[i], points[(i + 1) % n]
+        d01 = p1 - p0
+        d12 = p2 - p1
+        d02 = p2 - p0
+        denom = np.hypot(*d01) * np.hypot(*d12) * np.hypot(*d02)
+        if denom > 1e-9:
+            kappa[i] = 2.0 * abs(d01[0] * d12[1] - d01[1] * d12[0]) / denom
+    return kappa
+
+
+def cap_course_speeds(waypoints, lat_accel_max=2.5, max_accel=3.0, max_decel=3.0):
+    """Apply curvature speed cap and forward/backward accel limits to waypoints."""
+    waypoints = np.array(waypoints, dtype=np.float64, copy=True)
+    if len(waypoints) < 3 or lat_accel_max <= 0.0:
+        return waypoints.astype(np.float32)
+    pts = waypoints[:, :2]
+    ds_open = np.hypot(*np.diff(pts, axis=0).T)
+    med_ds = float(np.median(ds_open)) if ds_open.size else 0.05
+    closed = np.hypot(*(pts[-1] - pts[0])) < max(5.0 * med_ds, 0.5)
+    has_dup_end = closed and np.hypot(*(pts[-1] - pts[0])) < 1e-5
+    work = waypoints[:-1] if has_dup_end else waypoints
+    n = len(work)
+    pts_w = work[:, :2]
+    next_pts = np.roll(pts_w, -1, axis=0) if closed else pts_w[1:]
+    base_pts = pts_w if closed else pts_w[:-1]
+    ds = np.hypot(*(next_pts - base_pts).T)
+    kappa = _segment_curvatures(pts_w, closed)
+    v = np.minimum(work[:, 3], np.sqrt(lat_accel_max / np.maximum(kappa, 1e-6)))
+    n_seg = n if closed else n - 1
+    passes = 2 if closed else 1
+    for _ in range(passes):
+        for i in range(n_seg - 1, -1, -1):
+            nxt = (i + 1) % n
+            v[i] = min(v[i], float(np.sqrt(max(v[nxt], 0.0) ** 2 + 2.0 * max_decel * ds[i])))
+        for i in range(n_seg):
+            nxt = (i + 1) % n
+            v[nxt] = min(v[nxt], float(np.sqrt(max(v[i], 0.0) ** 2 + 2.0 * max_accel * ds[i])))
+    work[:, 3] = v
+    if has_dup_end:
+        waypoints[-1, 3] = v[0]
+    return waypoints.astype(np.float32)
+
+
+def make_course(waypoints, *, lat_accel_max=None, max_accel=3.0, max_decel=3.0):
     """Host-side: pair the raw waypoints with their closed quintic spline."""
     waypoints = np.asarray(waypoints, dtype=np.float32)
+    if lat_accel_max is not None and lat_accel_max > 0.0:
+        waypoints = cap_course_speeds(waypoints, lat_accel_max, max_accel, max_decel)
     return Course(waypoints, fit_quintic_spline(waypoints))
 
 
@@ -1258,9 +1309,12 @@ class MPPI(Node):
         # reference must not outrun the car, or the x/y targets run ahead and cut corners
         self.waypoints[:, 3] = np.minimum(self.waypoints[:, 3], self.config.MAX_SPEED)
         # Fixed course geometry on host: changing raceline size never recompiles JAX.
-        self.course = make_course(np.column_stack((
-            self.waypoints[:, :2], yaw, self.waypoints[:, 3],
-        )))
+        self.course = make_course(
+            np.column_stack((self.waypoints[:, :2], yaw, self.waypoints[:, 3])),
+            lat_accel_max=self.config.COURSE_LAT_ACCEL_MAX or None,
+            max_accel=self.config.MAX_ACCEL,
+            max_decel=-self.config.MIN_ACCEL,
+        )
 
         self.declare_parameter('publish_top_paths', False)
         self.publish_top_paths_enabled = self.get_parameter('publish_top_paths').value

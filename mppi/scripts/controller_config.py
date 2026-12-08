@@ -59,6 +59,7 @@ class MPPIConfig:
     CORRIDOR_ASYNC: bool = False
     CORRIDOR_MPC_RATE_HZ: float = 50.0
     CORRIDOR_MAX_SHIFT_STEPS: int = 10
+    COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: cap course corner speeds by a_lat <= this [m/s^2]
     # predict the measured state this far ahead [s] with the applied command, so plans
     # start where the car is when the new command lands (compute delay)
     DELAY_COMPENSATION: float = 0.0
@@ -118,6 +119,8 @@ class MPPIConfig:
             raise ValueError('corridor_mpc_rate_hz must be finite and positive')
         if not isinstance(self.CORRIDOR_MAX_SHIFT_STEPS, int) or self.CORRIDOR_MAX_SHIFT_STEPS < 0:
             raise ValueError('corridor_max_shift_steps must be a nonnegative integer')
+        if not math.isfinite(self.COURSE_LAT_ACCEL_MAX) or self.COURSE_LAT_ACCEL_MAX < 0:
+            raise ValueError('course_lat_accel_max must be finite and nonnegative')
         if self.DYNAMICS not in ('kinematic', 'dynamic'):
             raise ValueError('dynamics must be kinematic or dynamic')
         if self.H < 1 or self.T < 1:
