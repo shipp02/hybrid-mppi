@@ -1543,12 +1543,14 @@ class MPPI(Node):
     def _warm_up(self):
         """Compile only after the actual sensor geometry is available."""
         start = time.perf_counter()
+        async_corridor = self._is_async_corridor()
         observation = ControlObservation(
             np.zeros(self.config.NX, dtype=np.float32),
             np.zeros(self.grid.spec.num_beams, dtype=np.float32),
             np.float32(self.config.DT), np.bool_(False),
             steering_prefix=(np.zeros(self.config.steering_delay_steps, dtype=np.float32)
-                             if self.config.steering_delay_steps and not self._is_async_corridor() else None),
+                             if self.config.steering_delay_steps and not async_corridor else None),
+            previous_control=np.zeros(self.config.NU, dtype=np.float32) if async_corridor else None,
         )
         if self.tracker is None:
             reference = build_reference(observation.x0, self.course, self.config)
@@ -1806,7 +1808,9 @@ class MPPI(Node):
         if self.config.STEERING_DELAY_S:
             x0 = self._steering_history.predict_at_actuation(x0, now.nanoseconds, self.config)
         scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
-        planning = observation._replace(x0=x0, steering_prefix=None, scan_pose=scan_pose)
+        planning = observation._replace(
+            x0=x0, steering_prefix=None, scan_pose=scan_pose,
+            previous_control=self._last_tracker_action.astype(np.float32))
         planner.submit(planning, scan_pose, now.nanoseconds)
         return planning.x0
 

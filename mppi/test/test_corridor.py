@@ -547,6 +547,7 @@ class AsyncCorridorTest(unittest.TestCase):
         self.assertAlmostEqual(solve_args[0][2], 0.06 * np.tan(0.2) / node.config.WB)
         np.testing.assert_array_equal(submitted.scan_pose, obs.x0[:3])
         self.assertIsNone(submitted.steering_prefix)
+        np.testing.assert_array_equal(submitted.previous_control, [0., 0.])
         np.testing.assert_allclose(solve_args[1][:, 0], [1., 2., 3., 3.])
         self.assertLessEqual(solve_kwargs['dt_cmd'], 0.05)
         self.assertGreater(solve_kwargs['dt_cmd'], 0.0)
@@ -559,6 +560,9 @@ class AsyncCorridorTest(unittest.TestCase):
             time.monotonic(), 2_000_000_000, 2, np.array([1, 0, 0, 0]), 5.0)
         node._async_planner.latest_plan.return_value = bad_snapshot
         node._async_mpc_tick(types.SimpleNamespace(nanoseconds=2_000_000_000))
+        previous = node._async_planner.submit.call_args.args[0].previous_control
+        self.assertEqual(previous.dtype, np.float32)
+        np.testing.assert_allclose(previous, [1., .1])
         node._publish_stop.assert_called_once()
 
 
