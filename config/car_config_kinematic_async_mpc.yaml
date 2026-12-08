@@ -30,8 +30,12 @@ mppi_node:
     max_speed: 2.0
     min_speed: 0.0
     max_speed_lead: 1.0
+    # Cap corner speeds by curvature, then apply forward/backward accel limits.
+    course_lat_accel_max: 2.5
 
     # ------------------------------------------------------------ localization & runtime
+    # Keep the PF pose/scan convention of the baseline async preset.
+    # Verify this topic and scan registration before enabling drive.
     odom_topic: /pf/pose/odom
     lidar_forward_offset: 0.0
     grid_width: 10.0
@@ -92,6 +96,11 @@ mppi_node:
     sampling: uniform
     steer_bias: 0.15
     bias_duration: 0.3
+    # Combined simulation settings: reduce exploration at speed and scale
+    # steering costs with reference speed. Keep the separate grip hinge off.
+    explore_lat_accel: 3.0
+    lat_accel_cost_ref_speed: 3.0
+    lat_accel_hinge_weight: 0.0
 
     # ------------------------------------------------------------ actuator limits
     min_steer: -0.35
@@ -102,6 +111,8 @@ mppi_node:
     # ------------------------------------------------------------ vehicle model (kinematic)
     dynamics: kinematic
     wb: 0.33
+    # No lever-arm projection until the odometry origin and solver variant match.
+    pose_forward_offset: 0.0
     # Passed to acados as runtime parameters; matches calibrated turning circle.
     steering_curvature_gain: 1.09245
     steering_offset: 0.0
@@ -113,12 +124,18 @@ mppi_node:
 
     # ------------------------------------------------------------ acados tracker (async thread)
     tracker: acados
+    # Rebuild package to pick up the checked-in ball solver with stage-0 slew slack.
     tracker_prebuilt_dir: ''
     tracker_reference: corridor
     tracker_max_steer_rate: 3.141592653589793
     corridor_async: true
     corridor_mpc_rate_hz: 50.0
     corridor_max_shift_steps: 10
+    corridor_continuous_align: true
+    # Radius re-evaluation regressed simulated avoidance in some cases.
+    corridor_reeval_radii: false
+    # Stop on rejected solves; don't re-use an old plan on the car.
+    corridor_fallback_ticks: 0
     corridor_r_max: 0.5
     corridor_sqp_iters: 3
     corridor_speed_weight: 5.5
@@ -127,5 +144,7 @@ mppi_node:
     corridor_steer_rate_weight: 10.0
     corridor_terminal_xy_weight: 0.0
     corridor_q: 0.0
+    corridor_yaw_weight: 1.0
+    corridor_steer_weight: 1.0
     corridor_track_controls: false
     corridor_feedback: false
