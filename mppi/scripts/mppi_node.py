@@ -1422,6 +1422,7 @@ class MPPI(Node):
         self.course = make_course(np.column_stack((
             self.waypoints[:, :2], yaw, self.waypoints[:, 3],
         )))
+        self.declare_parameter('path_frame', 'map')
         self._lap_adapt_cfg = self._declare_lap_adapter_config()
         self._lap_map_generation = -1
         self.lap_adapter = self._create_lap_adapter()
@@ -1438,7 +1439,6 @@ class MPPI(Node):
         self.declare_parameter('publish_corridor', False)
         self.publish_corridor_enabled = self.get_parameter('publish_corridor').value
         self.last_corridor_export = None
-        self.declare_parameter('path_frame', 'map')
         self._publish_waypoints()
         self.path_publisher = (
             PathPublisherProcess(
