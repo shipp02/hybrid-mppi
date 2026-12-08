@@ -137,6 +137,18 @@ def apply_steering_delay(U, steering_prefix, steps):
     return U.at[:, 1].set(applied)
 
 
+def _pose_to_axle(x, offset):
+    """Project measured pose [x, y, yaw, ...] backward along heading to rear axle."""
+    return x.at[:2].add(-offset * jnp.array([jnp.cos(x[2]), jnp.sin(x[2])]))
+
+
+def _axle_to_pose(states, offset):
+    """Project rear-axle trajectory [..., (x, y, yaw, ...)] forward along heading."""
+    return states.at[..., :2].add(
+        offset * jnp.stack((jnp.cos(states[..., 2]), jnp.sin(states[..., 2])), axis=-1)
+    )
+
+
 def simulate(x0, U, cfg, steering_prefix=None):
     """
     Simulate one control sequence from x0
@@ -144,17 +156,16 @@ def simulate(x0, U, cfg, steering_prefix=None):
     :param U: control sequence u_0 ... u_{H-1}, shape (H, NU)
     :return: states x_0 ... x_H, shape (H+1, NX), starting with x0
     """
-    # TODO: apply step() H times. A for loop works, but jax.lax.scan compiles
-    #       much faster: jax.lax.scan(f, x0, U) calls carry, out = f(carry, u)
-    #       for each row u of U and returns the last carry and the stacked outs
     def f(carry, u):
         next_state = step(carry, u, cfg)
         return next_state, next_state
 
     applied = apply_steering_delay(U, steering_prefix, cfg.steering_delay_steps)
-    _, states = jax.lax.scan(f, x0, applied)
-
-    return jnp.concatenate((x0[jnp.newaxis, :], states), axis=0)
+    use_lever = cfg.POSE_FORWARD_OFFSET != 0.0 and cfg.DYNAMICS == 'kinematic'
+    start = _pose_to_axle(x0, cfg.POSE_FORWARD_OFFSET) if use_lever else x0
+    _, states = jax.lax.scan(f, start, applied)
+    trajectory = jnp.concatenate((start[jnp.newaxis, :], states), axis=0)
+    return _axle_to_pose(trajectory, cfg.POSE_FORWARD_OFFSET) if use_lever else trajectory
 
 
 def rollout(x0, U, cfg, steering_prefix=None):
@@ -194,7 +205,61 @@ def trajectory_to_grid_frame(trajectory, fallback_pose, grid):
     return trajectory_to_car_frame(trajectory, pose[0], pose[1], pose[2])
 
 
-def cost_components(X, U, ref, cfg, grid):
+def rollout_speed(X, cfg):
+    """Scalar forward speed magnitude along a trajectory."""
+    if cfg.DYNAMICS == 'dynamic':
+        return jnp.hypot(X[:, 3], X[:, 4])
+    return jnp.abs(X[:, 3])
+
+
+def lateral_acceleration(speed, steer, cfg):
+    """Kinematic lateral acceleration v^2 * tan(delta + offset) * gain / WB."""
+    return (speed ** 2) * jnp.tan(steer + cfg.STEERING_OFFSET) * cfg.STEERING_CURVATURE_GAIN / cfg.WB
+
+
+def steering_exploration_scale(speeds, cfg):
+    """Scale in (0, 1] capping steering exploration to EXPLORE_LAT_ACCEL at speed."""
+    if cfg.EXPLORE_LAT_ACCEL <= 0.0:
+        return jnp.ones_like(speeds)
+    max_delta = (
+        cfg.EXPLORE_LAT_ACCEL * cfg.WB
+        / (jnp.maximum(jnp.abs(speeds), 0.5) ** 2 * cfg.STEERING_CURVATURE_GAIN)
+    )
+    return jnp.minimum(1.0, max_delta / jnp.maximum(cfg.U_STD[1], 1e-6))
+
+
+def _scale_steer_for_cost(speed, steer, cfg):
+    """Scale steering by (max(speed, ref_speed)/ref_speed)^2 when lat-accel cost is enabled."""
+    eff_speed = jnp.maximum(jnp.abs(speed), cfg.LAT_ACCEL_COST_REF_SPEED)
+    return (
+        (eff_speed / cfg.LAT_ACCEL_COST_REF_SPEED) ** 2
+        * jnp.tan(steer + cfg.STEERING_OFFSET)
+        * cfg.STEERING_CURVATURE_GAIN
+    )
+
+
+def _steering_cost_terms(X, U, ref, cfg, previous_control=None):
+    """Compute effective steering input, previous step, and optional grip-limit hinge."""
+    speeds = rollout_speed(X, cfg)
+    mid_speed = 0.5 * (speeds[:-1] + speeds[1:])
+    if cfg.LAT_ACCEL_COST_REF_SPEED > 0.0:
+        # Scale R/Rd by reference speed so MPPI cannot cheapen straight-line steering by slowing.
+        cost_U = U.at[:, 1].set(_scale_steer_for_cost(ref[1:, 3], U[:, 1], cfg))
+        prev_u = None if previous_control is None else previous_control.at[1].set(
+            _scale_steer_for_cost(ref[0, 3], previous_control[1], cfg)
+        )
+    else:
+        cost_U = U
+        prev_u = previous_control
+    hinge_cost = jnp.zeros(U.shape[0], dtype=U.dtype)
+    if cfg.LAT_ACCEL_HINGE_WEIGHT > 0.0:
+        a_lat = lateral_acceleration(mid_speed, U[:, 1], cfg)
+        excess = jnp.maximum(jnp.abs(a_lat) - cfg.LAT_ACCEL_MAX, 0.0)
+        hinge_cost = cfg.LAT_ACCEL_HINGE_WEIGHT * (excess ** 2)
+    return cost_U, prev_u, hinge_cost
+
+
+def cost_components(X, U, ref, cfg, grid, previous_control=None):
     """Per-timestep objective terms shared by optimization and diagnostics."""
     tracked = db.tracking_state(X, cfg) if cfg.DYNAMICS == 'dynamic' else X
     error = tracked[1:] - ref[1:]
@@ -250,10 +315,12 @@ def cost_components(X, U, ref, cfg, grid):
     # them from pulling the plan across the inside of the corner.
     state_cost = state_cost * jnp.linspace(1.0, cfg.TRACKING_DECAY, state_cost.shape[0])
 
-    input_cost = jnp.sum(R * U ** 2, axis=1)
+    cost_U, prev_u, hinge_cost = _steering_cost_terms(X, U, ref, cfg, previous_control)
+    input_cost = jnp.sum(R * cost_U ** 2, axis=1) + hinge_cost
 
-    previous_U = jnp.concatenate((U[:1], U[:-1]), axis=0)
-    input_difference = U - previous_U
+    first_prev = cost_U[:1] if prev_u is None else prev_u[None, :]
+    previous_U = jnp.concatenate((first_prev, cost_U[:-1]), axis=0)
+    input_difference = cost_U - previous_U
     input_difference_cost = jnp.sum(
         Rd * input_difference ** 2,
         axis=1
@@ -290,13 +357,15 @@ def select_top_paths(X, C, parts):
                     {name: values[indices[0]] for name, values in parts.items()})
 
 
-def sample_controls(key, U, U_std, cfg):
+def sample_controls(key, U, U_std, cfg, steer_scale=None):
     """
     Sample T control sequences around U, inside the input bounds
     :param U: mean control sequence, shape (H, NU)
     :param U_std: std of each input at each step, shape (H, NU)
     :return: sampled control sequences, shape (T, H, NU)
     """
+    if steer_scale is not None:
+        U_std = U_std.at[:, 1].multiply(steer_scale)
     lower = jnp.array((cfg.MIN_ACCEL, cfg.MIN_STEER))
     upper = jnp.array((cfg.MAX_ACCEL, cfg.MAX_STEER))
 
@@ -423,9 +492,9 @@ def pass_on_one_side(U, weights, samples, X, S, costs, obstacle_costs, ref, x0, 
     return (*outputs, use_side)
 
 
-def sample_rollout_controls(key, U, U_std, x0, cfg):
+def sample_rollout_controls(key, U, U_std, x0, cfg, steer_scale=None):
     """Sample bounded commands and preserve the current nominal as a candidate."""
-    return sample_controls(key, U, U_std, cfg).at[0].set(U)
+    return sample_controls(key, U, U_std, cfg, steer_scale=steer_scale).at[0].set(U)
 
 
 class ProposalUpdate(NamedTuple):
@@ -438,26 +507,28 @@ class ProposalUpdate(NamedTuple):
     fallback_used: jax.Array
 
 
-def build_mode_proposals(U, cfg):
+def build_mode_proposals(U, cfg, steer_scale=None):
     """Seed nominal, left and right; added steering returns to zero, not opposite."""
     time = (jnp.arange(cfg.H) + 0.5) * cfg.DT
     phase = time / max(cfg.BIAS_DURATION, cfg.DT)
+    bias = cfg.STEER_BIAS if steer_scale is None else cfg.STEER_BIAS * steer_scale
     pulse = jnp.where(time < cfg.BIAS_DURATION,
-                      cfg.STEER_BIAS * jnp.sin(jnp.pi * phase) ** 2, 0.0)
+                      bias * jnp.sin(jnp.pi * phase) ** 2, 0.0)
     steering = U[None, :, 1] + jnp.array([0., 1., -1.])[:, None] * pulse
     proposals = jnp.broadcast_to(U, (3, *U.shape))
     return proposals.at[:, :, 1].set(jnp.clip(steering, cfg.MIN_STEER, cfg.MAX_STEER))
 
 
-def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None):
+def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
+                         steer_scale=None, previous_control=None):
     """One MPPI pass for one proposal, with existing fallback/braking behavior."""
-    U_samples = sample_rollout_controls(key, U, U_std, x0, cfg)
+    U_samples = sample_rollout_controls(key, U, U_std, x0, cfg, steer_scale=steer_scale)
 
     # 2. Simulate: roll out all T sequences from x0
     X_samples = rollout(x0, U_samples, cfg, steering_prefix)
 
-    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None))(
-        X_samples, U_samples, ref, cfg, grid)
+    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
+        X_samples, U_samples, ref, cfg, grid, previous_control)
     C = total_cost(parts)
     if cfg.DYNAMICS == 'dynamic':
         C = jnp.nan_to_num(C, nan=1e6, posinf=1e6, neginf=1e6)
@@ -484,8 +555,11 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     # The truncated sampler draws each input independently, so it keeps the
     # diagonal of Sigma_t: the weighted variance of each input. The std is
     # blended with the previous one and floored so the search never collapses.
+    diff = U_samples - U_new
+    if steer_scale is not None:
+        diff = diff.at[:, :, 1].divide(jnp.maximum(steer_scale, 1e-3))
     variance = jnp.sum(
-        weights[:, :, jnp.newaxis] * (U_samples - U_new) ** 2,
+        weights[:, :, jnp.newaxis] * diff ** 2,
         axis=0
     )
     U_std_new = (1.0 - cfg.COV_ALPHA) * U_std + cfg.COV_ALPHA * jnp.sqrt(variance)
@@ -494,22 +568,24 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     return ProposalUpdate(U_new, U_std_new, X_samples, weights, C, parts, fallback_used)
 
 
-def optimize_mppi_modes(key, proposals, U_std, x0, ref, cfg, grid, steering_prefix=None):
+def optimize_mppi_modes(key, proposals, U_std, x0, ref, cfg, grid, steering_prefix=None,
+                        steer_scale=None, previous_control=None):
     """Static three-way split preserves total rollout count, including remainders."""
     keys = jax.random.split(key, 3)
     counts = tuple(cfg.T // 3 + (mode < cfg.T % 3) for mode in range(3))
     return tuple(
         mppi_update_proposal(keys[mode], proposals[mode], U_std, x0, ref,
-                             replace(cfg, T=count), grid, steering_prefix=steering_prefix)
+                             replace(cfg, T=count), grid, steering_prefix=steering_prefix,
+                             steer_scale=steer_scale, previous_control=previous_control)
         for mode, count in enumerate(counts))
 
 
-def select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix=None):
+def select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix=None, previous_control=None):
     """Compare complete plans using common raw objective, never average modes."""
     controls = jnp.stack([update.controls for update in updates])
     trajectories = rollout(x0, controls, cfg, steering_prefix)
-    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None))(
-        trajectories, controls, ref, cfg, grid)
+    parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
+        trajectories, controls, ref, cfg, grid, previous_control)
     scores = jnp.sum(total_cost(parts), axis=1)
     if cfg.DYNAMICS == 'kinematic':
         # Preserve existing preference for fewer blocked steps, including when
@@ -539,13 +615,20 @@ def combine_mode_outputs(updates, selected, export_top_paths):
 
 
 def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False):
+                export_top_paths=False, previous_control=None):
     """One parallel MPPI pass per mode, followed by whole-plan selection."""
     if cfg.T < 3:
         raise ValueError('three-mode MPPI requires num_samples >= 3')
-    proposals = build_mode_proposals(U, cfg)
-    updates = optimize_mppi_modes(key, proposals, U_std, x0, ref, cfg, grid, steering_prefix)
-    selected = select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix)
+    if cfg.EXPLORE_LAT_ACCEL > 0.0:
+        nominal = simulate(x0, U, cfg, steering_prefix)
+        steer_scale = steering_exploration_scale(rollout_speed(nominal[:-1], cfg), cfg)
+    else:
+        steer_scale = None
+    proposals = build_mode_proposals(U, cfg, steer_scale=steer_scale)
+    updates = optimize_mppi_modes(
+        key, proposals, U_std, x0, ref, cfg, grid, steering_prefix,
+        steer_scale=steer_scale, previous_control=previous_control)
+    selected = select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix, previous_control)
     return combine_mode_outputs(updates, selected, export_top_paths)
 
 
@@ -578,6 +661,7 @@ class ControlObservation(NamedTuple):
     range_min: jax.Array | None = None
     scan_id: jax.Array | None = None
     scan_pose: jax.Array | None = None
+    previous_control: jax.Array | None = None
 
 
 class OptimizationResult(NamedTuple):
@@ -696,7 +780,8 @@ def optimize_controls(state, observation, reference, grid, cfg, export_top_paths
     key, sample_key = jax.random.split(state.key)
     outputs = mppi_update(
         sample_key, state.U, state.U_std, observation.x0, reference, cfg, grid,
-        steering_prefix=observation.steering_prefix, export_top_paths=export_top_paths)
+        steering_prefix=observation.steering_prefix, export_top_paths=export_top_paths,
+        previous_control=observation.previous_control)
     U, updated_std, samples, weights, selection = outputs[:5]
     top_paths = outputs[5] if export_top_paths else None
     U_std = updated_std if cfg.COV_UPDATE else state.U_std
@@ -913,9 +998,12 @@ class SentSteeringHistory:
             commands.pop(0)
 
     def predict_at_actuation(self, state, stamp_ns, cfg):
-        """Advance measured pose through pending steering; speed held, no frame change."""
+        """Advance measured pose through pending steering; speed held, projects lever if set."""
         start = stamp_ns - round(cfg.STEERING_DELAY_S * 1e9)
         pose = np.array(state, dtype=float, copy=True)
+        lever = float(getattr(cfg, 'POSE_FORWARD_OFFSET', 0.0))
+        if lever:
+            pose[:2] -= lever * np.array([np.cos(pose[2]), np.sin(pose[2])])
         cursor, active = start, 0.
         for stamp, steer in self._commands:
             if stamp > stamp_ns:
@@ -925,6 +1013,8 @@ class SentSteeringHistory:
                 cursor = stamp
             active = steer
         self._advance_pose(pose, active, (stamp_ns - cursor) * 1e-9, cfg)
+        if lever:
+            pose[:2] += lever * np.array([np.cos(pose[2]), np.sin(pose[2])])
         return pose.astype(np.float32)
 
     @staticmethod
@@ -991,6 +1081,7 @@ class CorridorPlanSnapshot:
     sequence: int
     selection_metrics: object
     planning_ms: float
+    grid_snapshot: tuple | None = None
 
 
 class AsyncMetricRecorder:
@@ -1131,7 +1222,23 @@ class AsyncCorridorPlanner:
         result, nominal, corridor = self._plan_fn(
             self.control_state, planning, reference, self.grid, self.cfg,
             scan_pose, export_top_paths=self._publish_top_paths)
-        states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
+        if self.cfg.CORRIDOR_REEVAL_RADII and hasattr(result.grid, 'spec'):
+            states, controls, corridor_host, free_dist, origin_cells, has_origin = jax.device_get((
+                nominal, result.state.U, corridor,
+                result.grid.free_distance, result.grid.origin_cells, result.grid.has_origin,
+            ))
+            spec = result.grid.spec
+            grid_snapshot = (
+                np.asarray(free_dist, dtype=float),
+                np.asarray(origin_cells, dtype=int),
+                float(spec.resolution),
+                float(spec.inflation_radius),
+                float(spec.distance_cap),
+                bool(has_origin),
+            )
+        else:
+            states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
+            grid_snapshot = None
         self.control_state, self.grid = result.state, result.grid
         self._last_plan_mono = plan_start
         self._record_visualizations(states, corridor_host, result.top_paths, now_ns)
@@ -1146,6 +1253,7 @@ class AsyncCorridorPlanner:
             self._sequence,
             result.selection_metrics,
             planning_ms,
+            grid_snapshot=grid_snapshot,
         )
 
     def _record_visualizations(self, states, corridor, top_paths, now_ns):
@@ -1751,18 +1859,32 @@ class MPPI(Node):
             else float(np.clip(solve_mono - last_action_mono, 1e-4, self.config.DT))
         )
         try:
+            grid_snap = getattr(snapshot, 'grid_snapshot', None) if self.config.CORRIDOR_REEVAL_RADII else None
             states, controls, corridor, k0, first_invalid = align_corridor_horizon(
-                snapshot.states, snapshot.controls, snapshot.corridor, dt_plan, self.config)
+                snapshot.states, snapshot.controls, snapshot.corridor, dt_plan, self.config,
+                x0=planning_x0 if self.config.CORRIDOR_CONTINUOUS_ALIGN or grid_snap is not None else None,
+                continuous=self.config.CORRIDOR_CONTINUOUS_ALIGN,
+                grid_snapshot=grid_snap,
+            )
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
                     planning_x0, states, controls, self._last_tracker_action,
                     reference=states, corridor=corridor, dt_cmd=dt_cmd)
+            self._last_tracked_plan = tracked.copy()
+            self._last_tracked_mono = solve_mono
+            self._consecutive_mpc_fallbacks = 0
         except (RuntimeError, ValueError) as exc:
-            self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
-            self._async_stats.fallbacks += 1
-            with self.profiler.measure('host.stop_publish'):
-                self._publish_stop(now)
-            return
+            fallback_action = self._fallback_async_action(solve_mono)
+            if fallback_action is not None:
+                tracked = fallback_action
+                self._async_stats.fallbacks += 1
+                k0, first_invalid = 0, None
+            else:
+                self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
+                self._async_stats.fallbacks += 1
+                with self.profiler.measure('host.stop_publish'):
+                    self._publish_stop(now)
+                return
 
         self._last_tracker_action = tracked[0].copy()
         self._last_tracker_action_mono = time.monotonic()
@@ -1779,6 +1901,19 @@ class MPPI(Node):
         with self.profiler.measure('host.metrics'):
             self._publish_metrics(observation, control_start, now, snapshot.selection_metrics)
         self._log_control_stats(control_start)
+
+    def _fallback_async_action(self, solve_mono):
+        """Shift previous collision-free tracked plan for up to CORRIDOR_FALLBACK_TICKS."""
+        max_ticks = getattr(self.config, 'CORRIDOR_FALLBACK_TICKS', 0)
+        plan = getattr(self, '_last_tracked_plan', None)
+        plan_mono = getattr(self, '_last_tracked_mono', None)
+        count = getattr(self, '_consecutive_mpc_fallbacks', 0)
+        if max_ticks <= 0 or plan is None or plan_mono is None or count >= max_ticks:
+            return None
+        elapsed = max(0.0, solve_mono - plan_mono)
+        shift = min(int(elapsed / self.config.DT), len(plan) - 1)
+        self._consecutive_mpc_fallbacks = count + 1
+        return np.vstack((plan[shift:], np.repeat(plan[-1:], shift, axis=0)))
 
     def _prepare_control_observation(self, now):
         """Validate sensors and compute host-side timing/reset policy."""

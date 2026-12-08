@@ -16,6 +16,10 @@ class MPPIConfig:
     COV_UPDATE: bool = True  # bonus: adapt the sampling std of each step
     STEER_BIAS: float = 0.15  # left/right proposal steering pulse [rad]
     BIAS_DURATION: float = 0.3  # pulse duration, then resume nominal steering [s]
+    EXPLORE_LAT_ACCEL: float = 0.0  # >0: cap steering exploration & bias by a_lat / v^2 [m/s^2]
+    LAT_ACCEL_COST_REF_SPEED: float = 0.0  # >0: scale steering R/Rd costs by (v/v_ref)^2 [m/s]
+    LAT_ACCEL_MAX: float = 2.5  # soft lateral-accel grip hinge threshold [m/s^2]
+    LAT_ACCEL_HINGE_WEIGHT: float = 0.0  # >0: penalty weight on max(0, |a_lat| - LAT_ACCEL_MAX)^2
     REFERENCE: str = "quintic"  # "quintic" spline or "linear" waypoint interpolation
     # speed setpoint = v + a * lead; a P speed loop needs lead ~ 1/gain to realize a
     SPEED_LEAD_TIME: float = 0.05  # when accelerating
@@ -40,6 +44,9 @@ class MPPIConfig:
     # MPC smooths controls inside balls around MPPI, retaining MPPI speed targets.
     CORRIDOR_R_MAX: float = 0.5  # largest ball radius [m] (paper r_max)
     CORRIDOR_Q: float = 0.0  # optional MPC position regularizer toward ball centers
+    CORRIDOR_YAW_WEIGHT: float = 0.0  # optional MPC yaw regularizer inside corridor
+    CORRIDOR_STEER_WEIGHT: float = 0.0  # optional MPC steering regularizer inside corridor
+    CORRIDOR_LATERAL_Q: float = 0.0  # optional cross-track-only ball regularizer (no longitudinal drag)
     # solver iterations per tick: the ball constraint has zero gradient at its center,
     # where the MPPI warm start puts the first linearization
     CORRIDOR_SQP_ITERS: int = 3
@@ -59,6 +66,9 @@ class MPPIConfig:
     CORRIDOR_ASYNC: bool = False
     CORRIDOR_MPC_RATE_HZ: float = 50.0
     CORRIDOR_MAX_SHIFT_STEPS: int = 10
+    CORRIDOR_CONTINUOUS_ALIGN: bool = False
+    CORRIDOR_REEVAL_RADII: bool = False
+    CORRIDOR_FALLBACK_TICKS: int = 0
     COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: cap course corner speeds by a_lat <= this [m/s^2]
     # predict the measured state this far ahead [s] with the applied command, so plans
     # start where the car is when the new command lands (compute delay)
@@ -66,6 +76,7 @@ class MPPIConfig:
     # ---------------------------------------------------
 
     WB: float = 0.33  # Wheelbase [m]
+    POSE_FORWARD_OFFSET: float = 0.0  # >0: measured pose is this far ahead of rear axle [m]
     STEERING_CURVATURE_GAIN: float = 1.0  # Applied to tan(steering + offset) / WB in MPPI/MPC
     STEERING_DELAY_S: float = 0.0  # Steering dead time for direct kinematic MPPI
     STEERING_OFFSET: float = 0.0  # kinematic: wheels point this much left of the command [rad]
@@ -109,7 +120,8 @@ class MPPIConfig:
         if self.CORRIDOR_R_MAX <= 0 or self.CORRIDOR_SQP_ITERS < 1 or self.DELAY_COMPENSATION < 0:
             raise ValueError('corridor r_max and solver iterations must be positive, delay >= 0')
         nonnegative = (
-            'CORRIDOR_Q', 'CORRIDOR_SPEED_WEIGHT', 'CORRIDOR_ACCEL_RATE_WEIGHT',
+            'CORRIDOR_Q', 'CORRIDOR_YAW_WEIGHT', 'CORRIDOR_STEER_WEIGHT', 'CORRIDOR_LATERAL_Q',
+            'CORRIDOR_SPEED_WEIGHT', 'CORRIDOR_ACCEL_RATE_WEIGHT',
             'CORRIDOR_STEER_RATE_WEIGHT', 'CORRIDOR_TERMINAL_XY_WEIGHT',
         )
         if any(not math.isfinite(getattr(self, name)) or getattr(self, name) < 0
@@ -119,6 +131,8 @@ class MPPIConfig:
             raise ValueError('corridor_mpc_rate_hz must be finite and positive')
         if not isinstance(self.CORRIDOR_MAX_SHIFT_STEPS, int) or self.CORRIDOR_MAX_SHIFT_STEPS < 0:
             raise ValueError('corridor_max_shift_steps must be a nonnegative integer')
+        if not isinstance(self.CORRIDOR_FALLBACK_TICKS, int) or self.CORRIDOR_FALLBACK_TICKS < 0:
+            raise ValueError('corridor_fallback_ticks must be a nonnegative integer')
         if not math.isfinite(self.COURSE_LAT_ACCEL_MAX) or self.COURSE_LAT_ACCEL_MAX < 0:
             raise ValueError('course_lat_accel_max must be finite and nonnegative')
         if self.DYNAMICS not in ('kinematic', 'dynamic'):
@@ -129,6 +143,14 @@ class MPPIConfig:
             raise ValueError('steer_bias must be finite and nonnegative')
         if not math.isfinite(self.BIAS_DURATION) or self.BIAS_DURATION < 0:
             raise ValueError('bias_duration must be finite and nonnegative')
+        if not math.isfinite(self.EXPLORE_LAT_ACCEL) or self.EXPLORE_LAT_ACCEL < 0:
+            raise ValueError('explore_lat_accel must be finite and nonnegative')
+        if not math.isfinite(self.LAT_ACCEL_COST_REF_SPEED) or self.LAT_ACCEL_COST_REF_SPEED < 0:
+            raise ValueError('lat_accel_cost_ref_speed must be finite and nonnegative')
+        if not math.isfinite(self.LAT_ACCEL_MAX) or self.LAT_ACCEL_MAX <= 0:
+            raise ValueError('lat_accel_max must be finite and positive')
+        if not math.isfinite(self.LAT_ACCEL_HINGE_WEIGHT) or self.LAT_ACCEL_HINGE_WEIGHT < 0:
+            raise ValueError('lat_accel_hinge_weight must be finite and nonnegative')
         if not math.isfinite(self.MAX_SPEED_LEAD) or self.MAX_SPEED_LEAD <= 0:
             raise ValueError('max_speed_lead must be finite and positive')
         if not math.isfinite(self.CLEARANCE_WEIGHT) or self.CLEARANCE_WEIGHT < 0:
@@ -137,6 +159,8 @@ class MPPIConfig:
             raise ValueError('tracking_decay must lie in [0, 1]')
         if not math.isfinite(self.STOP_MARGIN) or self.STOP_MARGIN < 0:
             raise ValueError('stop_margin must be finite and nonnegative')
+        if not math.isfinite(self.POSE_FORWARD_OFFSET) or self.POSE_FORWARD_OFFSET < 0:
+            raise ValueError('pose_forward_offset must be finite and nonnegative')
         if not math.isfinite(self.STEERING_CURVATURE_GAIN) or self.STEERING_CURVATURE_GAIN <= 0:
             raise ValueError('steering_curvature_gain must be finite and positive')
         if not math.isfinite(self.STEERING_OFFSET) or abs(self.STEERING_OFFSET) > 0.1:
