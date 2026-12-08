@@ -88,10 +88,12 @@ def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose
     """Returns (passed, smallest body gap, lateral position at the box, steering reversals,
     speed at the box)."""
     xs = np.arange(-5.0, 40.0, 0.05)
-    course = jnp.asarray(np.column_stack((xs, 0 * xs, 0 * xs, 0 * xs + speed)).astype(np.float32))
-    grid = c.og.OccupancyGrid.create(
-        width=10.0, height=10.0, resolution=0.05, num_beams=811,
-        inflation_radius=inflation, distance_cap=inflation + clearance_range)
+    course = np.column_stack((xs, 0 * xs, 0 * xs, 0 * xs + speed)).astype(np.float32)
+    grid = c.og.OccupancyGrid.create(**c.og.size_grid_for_horizon(
+        dict(width=10.0, height=10.0, resolution=0.05, num_beams=811,
+             inflation_radius=inflation, distance_cap=inflation + clearance_range),
+        cfg,
+    ))
     state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, cfg.NU)),
                               jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))
     x = np.array([0.0, 0.0, 0.0, speed if start_speed is None else start_speed], np.float32)
@@ -108,7 +110,8 @@ def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose
         observation = c.ControlObservation(
             seen, lidar(*x[:3], box, wall), np.float32(cfg.DT), np.bool_(False),
             np.float32(10.0), prefix)
-        result = c.control_step(state, observation, course, grid, cfg)
+        ref = c.build_reference(seen, course, cfg)
+        result = c.control_step(state, observation, ref, grid, cfg)
         state, grid = result.state, result.grid
         steer = float(result.action[1])
         applied = sent[-delay] if delay else steer

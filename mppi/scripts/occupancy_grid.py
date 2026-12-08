@@ -9,6 +9,7 @@ Standard ROS nav_msgs/OccupancyGrid layout:
 from __future__ import annotations
 
 import functools
+import math
 from dataclasses import dataclass, replace
 
 import jax
@@ -236,3 +237,28 @@ class OccupancyGrid:
         """True if world XY coordinates lie inside the active rolling grid."""
         _, _, inside = self._lookup_indices(pos)
         return inside
+
+
+def required_grid_span(cfg, *, margin: float | None = None) -> float:
+    """Minimum square grid span [m] so MAX_SPEED rollouts stay inside the grid."""
+    horizon_s = float(cfg.H) * float(cfg.DT)
+    delay_s = max(float(getattr(cfg, 'STEERING_DELAY_S', 0.0)),
+                  float(getattr(cfg, 'DELAY_COMPENSATION', 0.0)))
+    if margin is None:
+        margin = max(1.0, float(getattr(cfg, 'CORRIDOR_R_MAX', 0.0)) + 0.5)
+    if not math.isfinite(margin) or margin < 0.0:
+        raise ValueError('grid margin must be finite and nonnegative')
+    reach = max(float(cfg.MAX_SPEED), 0.0) * (horizon_s + delay_s) + float(margin)
+    return 2.0 * reach
+
+
+def size_grid_for_horizon(settings: dict, cfg, *, margin: float | None = None) -> dict:
+    """Expand grid width and height when smaller than the MAX_SPEED rollout reach."""
+    min_span = required_grid_span(cfg, margin=margin)
+    sized = dict(settings)
+    for axis in ('width', 'height'):
+        configured = sized.get(axis, min_span)
+        if not math.isfinite(configured) or configured <= 0.0:
+            raise ValueError(f'grid {axis} must be finite and positive')
+        sized[axis] = max(float(configured), min_span)
+    return sized

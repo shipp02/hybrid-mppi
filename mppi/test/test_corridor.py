@@ -81,10 +81,37 @@ class CorridorTest(unittest.TestCase):
         np.testing.assert_allclose(centers, plan[:, :2])
         np.testing.assert_allclose(np.asarray(radii)[8:], 0.25, atol=0.05)
 
-    def test_out_of_grid_centers_are_invalid(self):
+    def test_out_of_grid_tail_is_not_clamped_and_invalid_start_is_rejected(self):
         plan = straight_plan(length=20.)
-        _, radii = cr.plan_corridor(plan, self.x0, self.grid, self.cfg)
-        self.assertEqual(float(radii[-1]), 0.0)
+        centers, radii = cr.plan_corridor(plan, self.x0, self.grid, self.cfg)
+        self.assertAlmostEqual(float(radii[-1]), self.cfg.CORRIDOR_R_MAX, places=6)
+        (clamped_c, clamped_r), first_invalid = clamp_corridor_tail((centers, radii))
+        self.assertIsNone(first_invalid)
+        np.testing.assert_allclose(clamped_c, centers)
+        np.testing.assert_allclose(clamped_r, radii)
+
+        far_start = straight_plan(length=20.).at[:, 0].add(20.0)
+        _, far_radii = cr.plan_corridor(far_start, self.x0, self.grid, self.cfg)
+        self.assertEqual(float(far_radii[0]), 0.0)
+
+        empty_grid = c.og.OccupancyGrid.create(
+            width=11., height=3., resolution=.05, inflation_radius=.15,
+            distance_cap=self.cfg.CORRIDOR_R_MAX + .15,
+            num_beams=BEAMS, angle_min=-ANGLE, angle_max=ANGLE)
+        _, empty_radii = cr.plan_corridor(plan, self.x0, empty_grid, self.cfg)
+        np.testing.assert_array_equal(np.asarray(empty_radii), 0.0)
+
+        # In-grid obstacle before out-of-grid tail still clamps at the obstacle.
+        blocked_occ = self.grid.occ.at[:, 150:].set(1.0)
+        from dataclasses import replace
+        blocked_grid = replace(
+            self.grid, occ=blocked_occ,
+            free_distance=c.og.capped_distance(blocked_occ >= self.grid.spec.occ_threshold, self.grid.spec))
+        blocked_c, blocked_r = cr.plan_corridor(plan, self.x0, blocked_grid, self.cfg)
+        self.assertGreater(float(blocked_r[0]), 0.0)
+        self.assertTrue(bool(jnp.any(blocked_r == 0.0)))
+        _, first_blocked = clamp_corridor_tail((blocked_c, blocked_r))
+        self.assertIsNotNone(first_blocked)
 
     def test_corridor_is_deterministic(self):
         first = cr.plan_corridor(straight_plan(), self.x0, self.grid, self.cfg)

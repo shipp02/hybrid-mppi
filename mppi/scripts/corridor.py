@@ -26,8 +26,10 @@ def to_car_frame(xy, pose):
 
 
 def corridor_centers_are_usable(centers, grid):
-    """Require in-grid free centers instead of trusting clipped edge queries."""
-    return grid.contains(centers) & grid.is_free(centers)
+    """Require free in-grid start; allow free/unobserved out-of-grid tail centers."""
+    in_grid = grid.contains(centers)
+    tail = jnp.arange(centers.shape[0]) > 0
+    return (in_grid | (grid.has_origin & tail)) & grid.is_free(centers)
 
 
 @partial(jax.jit, static_argnames=('cfg',))
@@ -36,17 +38,25 @@ def plan_corridor(nominal, scan_pose, grid, cfg):
 
     scan_pose is retained in the signature for caller compatibility; grid
     queries use world XY coordinates directly on the world-aligned rolling
-    grid. Blocked, zero-clearance, and out-of-grid centers get radius zero: an
-    invalid-corridor sentinel rejected by the host tracker before solving.
-    Unknown cells follow the grid's occupancy policy; a clearance ball is not a
-    certificate of observed free space.
+    grid. In-grid blocked/zero-clearance centers and uninitialized or
+    out-of-grid horizon starts get radius zero (rejected/clamped by the
+    tracker). Out-of-grid tail centers keep their nominal XY center with
+    CORRIDOR_R_MAX so rollouts past the local grid are not clamped to a
+    stationary ball at the grid boundary.
     """
     del scan_pose
     centers = nominal[:, :2]
     clearance = grid.clearance(centers)
     room = clearance - grid.spec.inflation_radius
-    valid = corridor_centers_are_usable(centers, grid) & (room > 0.0)
-    radii = jnp.where(valid, jnp.minimum(room, cfg.CORRIDOR_R_MAX), 0.0)
+    in_grid = grid.contains(centers)
+    tail = jnp.arange(centers.shape[0]) > 0
+    free_in_grid = in_grid & (room > 0.0)
+    unobserved_tail = grid.has_origin & tail & ~in_grid
+    radii = jnp.where(
+        free_in_grid,
+        jnp.minimum(room, cfg.CORRIDOR_R_MAX),
+        jnp.where(unobserved_tail, cfg.CORRIDOR_R_MAX, 0.0),
+    )
     return centers, radii
 
 

@@ -1222,6 +1222,16 @@ class MPPI(Node):
             self.declare_parameter('grid_' + name, getattr(og.GridConfig(), name))
             self._grid_settings[name] = self.get_parameter('grid_' + name).value
         og.GridConfig(**self._grid_settings)  # fail startup on invalid tuning
+        configured_width = float(self._grid_settings['width'])
+        configured_height = float(self._grid_settings['height'])
+        self._grid_settings = og.size_grid_for_horizon(self._grid_settings, self.config)
+        if (self._grid_settings['width'] > configured_width
+                or self._grid_settings['height'] > configured_height):
+            self.get_logger().info(
+                f"Auto-sized rolling grid for max_speed={self.config.MAX_SPEED:.2f} m/s: "
+                f"{configured_width:.2f}x{configured_height:.2f} -> "
+                f"{self._grid_settings['width']:.2f}x{self._grid_settings['height']:.2f} m")
+        og.GridConfig(**self._grid_settings)
         self.grid = None
         self._grid_frames = None
 

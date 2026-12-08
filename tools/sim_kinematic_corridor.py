@@ -81,8 +81,11 @@ class Planner:
         self.cfg, self.course, self.laser = cfg, c.make_course(route), laser
         self.state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, 2)),
                                        jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, 2)))
-        settings = {k: params['grid_'+k] for k in ('width','height','resolution','min_hit_range',
-                                                    'decay','hit_inc','occ_threshold')}
+        settings = c.og.size_grid_for_horizon(
+            {k: params['grid_'+k] for k in ('width', 'height', 'resolution', 'min_hit_range',
+                                            'decay', 'hit_inc', 'occ_threshold')},
+            cfg,
+        )
         self.grid = c.og.OccupancyGrid.create(**settings, angle_min=BEAM_ANGLES[0],
             angle_max=BEAM_ANGLES[-1], num_beams=len(BEAM_ANGLES), inflation_radius=params['obstacle_inflation'],
             distance_cap=params['obstacle_inflation']+cfg.CORRIDOR_R_MAX)
@@ -202,7 +205,7 @@ def run_suite(args):
     params = yaml.safe_load(args.config.read_text())['mppi_node']['ros__parameters']
     base, _, _ = load_config(args.config)
     # Forecast-mode horizons start at actuation; no second rollout prefix.
-    cfg = replace(base, MAX_SPEED=3.5, STEERING_DELAY_S=0.,
+    cfg = replace(base, MAX_SPEED=max(3.5, args.speed), STEERING_DELAY_S=0.,
                   STEERING_CURVATURE_GAIN=params['steering_curvature_gain'])
     route = np.loadtxt(ROOT/'mppi/waypoints/levine_real_smooth.csv', delimiter=',', skiprows=1)
     route[:, 3] = args.speed

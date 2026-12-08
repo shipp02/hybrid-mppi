@@ -9,6 +9,7 @@ import numpy as np
 from scipy.ndimage import distance_transform_edt
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
+from controller_config import MPPIConfig
 import occupancy_grid as og
 
 
@@ -75,6 +76,28 @@ class RollingLeakyGridTest(unittest.TestCase):
         actual = np.asarray(jax.jit(og.capped_distance, static_argnums=(1,))(
             jnp.asarray(occ), self.grid.spec))
         np.testing.assert_allclose(actual, expected, atol=1e-5)
+
+    def test_size_grid_for_horizon_scales_with_max_speed_and_delay(self):
+        base = {'width': 10.0, 'height': 10.0, 'resolution': 0.05}
+        low = og.size_grid_for_horizon(base, MPPIConfig(MAX_SPEED=2.0, H=40, DT=0.05))
+        self.assertEqual((low['width'], low['height']), (10.0, 10.0))
+
+        fast = og.size_grid_for_horizon(base, MPPIConfig(MAX_SPEED=3.5, H=40, DT=0.05))
+        self.assertAlmostEqual(fast['width'], 16.0)
+        self.assertAlmostEqual(fast['height'], 16.0)
+
+        delayed = og.size_grid_for_horizon(
+            base, MPPIConfig(MAX_SPEED=3.5, H=40, DT=0.05, STEERING_DELAY_S=0.18))
+        self.assertAlmostEqual(delayed['width'], 17.26)
+        self.assertAlmostEqual(delayed['height'], 17.26)
+
+        larger = og.size_grid_for_horizon(
+            {'width': 24.0, 'height': 12.0}, MPPIConfig(MAX_SPEED=3.5, H=40, DT=0.05))
+        self.assertEqual(larger['width'], 24.0)
+        self.assertAlmostEqual(larger['height'], 16.0)
+
+        with self.assertRaises(ValueError):
+            og.size_grid_for_horizon({'width': 0.0, 'height': 10.0}, MPPIConfig())
 
 
 if __name__ == '__main__':
