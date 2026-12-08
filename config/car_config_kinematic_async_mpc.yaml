@@ -24,14 +24,14 @@ mppi_node:
   ros__parameters:
 
     # ------------------------------------------------------------ route & speed
-    track: levine_real_smooth.csv
+    track: levine_real_smooth_5p0.csv
     # Conservative initial cap for first async MPC validation; step up via
     # max_speed:=2.5 or 3.0 on the launch CLI once tracking/latency are clean.
-    max_speed: 2.0
+    max_speed: 4.0
     min_speed: 0.0
     max_speed_lead: 1.0
     # Cap corner speeds by curvature, then apply forward/backward accel limits.
-    course_lat_accel_max: 2.5
+    course_lat_accel_max: 1.6
 
     # ------------------------------------------------------------ localization & runtime
     # Keep the PF pose/scan convention of the baseline async preset.
