@@ -51,4 +51,20 @@ Every function operates at one level of abstraction. A reader should understand 
 - [ ] Is every helper more than a pass-through or single-call wrapper?
 - [ ] Are host and compute responsibilities cleanly separated?
 
+# Diagnosing Issues and Running Experiments
+
+When performing issue diagnosis, create a documentation file in `docs/issues/`. The file
+should include the user report. The data files that are being used to diagnose the issue
+(rosbags, other data).
+
+Include details of analysis performed on the data. If using scripts within the repo, record
+commands used and their outputs. Prefer building tooling within the repo to diagnose issue
+instead of one-off scripts and long python one-liners that are executed once.
+
+When reporting results of analysis and experiments, include plots of trajectories or any
+other relevant data so user can verify provided commentary and analysis themselves.
+
+If user refers to document in subsequent conversation and asks for new experiments or
+provides new ideas, they should be recorded in respective section. When a sequence of
+experiments is requested, update the file after each experiment.
 
