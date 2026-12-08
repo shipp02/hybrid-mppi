@@ -32,14 +32,17 @@ class MapObstacleDebug:
     Marker clusters are per-scan surfaces, not persistent object IDs or tracks.
     """
 
-    def __init__(self, node):
+    def __init__(self, node, publish_markers=True):
         self.node = node
+        self.publish_markers = bool(publish_markers)
         self.matcher = None
         self.frame = ''
         self.scan = None
         self.scan_sequence = 0
         self.processed = None
         self.generation = 0
+        self.last_unmapped_points = np.empty((0, 2), dtype=np.float64)
+        self.last_unmapped_stamp_ns = None
         self.allowance = self._parameter('map_match_allowance', 0.10)
         self.threshold = self._parameter('map_occupied_threshold', 65)
         self.max_age = self._parameter('obstacle_marker_max_scan_age', 0.5)
@@ -51,7 +54,10 @@ class MapObstacleDebug:
         qos = QoSProfile(depth=1, durability=DurabilityPolicy.TRANSIENT_LOCAL,
                          reliability=ReliabilityPolicy.RELIABLE)
         self.subscription = node.create_subscription(OccupancyGrid, '/map', self._map, qos)
-        self.publisher = node.create_publisher(MarkerArray, '/mppi/map_obstacles', 1)
+        self.publisher = (
+            node.create_publisher(MarkerArray, '/mppi/map_obstacles', 1)
+            if self.publish_markers else None
+        )
         self.timer = node.create_timer(0.1, self._update)
 
     def _parameter(self, name, default):
@@ -103,9 +109,12 @@ class MapObstacleDebug:
                 f'Map obstacle TF/classification unavailable: {exc}', throttle_duration_sec=2.0)
             return
         labels = self.matcher.classify(points)
-        clusters = cluster_scan(points, np.asarray(scan.ranges), labels, valid,
-                                scan.angle_increment, self.cfg)
-        self._publish(scan.header.stamp, points, labels, valid, clusters)
+        self.last_unmapped_points = points[valid & (labels == UNMAPPED)]
+        self.last_unmapped_stamp_ns = stamp.nanoseconds
+        if self.publish_markers:
+            clusters = cluster_scan(points, np.asarray(scan.ranges), labels, valid,
+                                    scan.angle_increment, self.cfg)
+            self._publish(scan.header.stamp, points, labels, valid, clusters)
         self.processed = key
 
     def _map_points(self, scan):
@@ -120,6 +129,10 @@ class MapObstacleDebug:
         return mapped, valid
 
     def _clear(self):
+        self.last_unmapped_points = np.empty((0, 2), dtype=np.float64)
+        self.last_unmapped_stamp_ns = None
+        if self.publisher is None:
+            return
         marker = Marker()
         marker.action = Marker.DELETEALL
         self.publisher.publish(MarkerArray(markers=[marker]))

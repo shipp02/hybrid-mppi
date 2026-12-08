@@ -20,7 +20,9 @@ from geometry_msgs.msg import Point
 from visualization_msgs.msg import Marker
 from rclpy.executors import ExternalShutdownException
 from std_msgs.msg import Float32
+from std_srvs.srv import SetBool, Trigger
 from rclpy.signals import SignalHandlerOptions
+from lap_adapter import LapAdapter, LapAdapterConfig, MapDistanceField
 from utils import calc_interpolated_ref_trajectory, calc_interpolated_ref_trajectory_gpu, shift_sequence
 from quintic_spline import (
     QuinticSpline, fit_quintic_spline, sample_quintic_reference,
@@ -1417,12 +1419,12 @@ class MPPI(Node):
         # reference must not outrun the car, or the x/y targets run ahead and cut corners
         self.waypoints[:, 3] = np.minimum(self.waypoints[:, 3], self.config.MAX_SPEED)
         # Fixed course geometry on host: changing raceline size never recompiles JAX.
-        self.course = make_course(
-            np.column_stack((self.waypoints[:, :2], yaw, self.waypoints[:, 3])),
-            lat_accel_max=self.config.COURSE_LAT_ACCEL_MAX or None,
-            max_accel=self.config.MAX_ACCEL,
-            max_decel=-self.config.MIN_ACCEL,
-        )
+        self.course = make_course(np.column_stack((
+            self.waypoints[:, :2], yaw, self.waypoints[:, 3],
+        )))
+        self._lap_adapt_cfg = self._declare_lap_adapter_config()
+        self._lap_map_generation = -1
+        self.lap_adapter = self._create_lap_adapter()
 
         self.declare_parameter('publish_top_paths', False)
         self.publish_top_paths_enabled = self.get_parameter('publish_top_paths').value
@@ -1450,6 +1452,126 @@ class MPPI(Node):
 
         self._sensor_wait_started_at = time.perf_counter()
         self.get_logger().info(f'MPPI initialized on {track}; waiting for odometry and LiDAR scan')
+
+    def _declare_lap_adapter_config(self):
+        values = {}
+        for field in fields(LapAdapterConfig):
+            name = 'lap_adapt_' + field.name
+            self.declare_parameter(name, field.default)
+            values[field.name] = config_value(name, field.default, self.get_parameter(name).value)
+        return LapAdapterConfig(**values)
+
+    def _create_lap_adapter(self):
+        if not self._lap_adapt_cfg.enabled:
+            return None
+        adapter = LapAdapter(
+            self.waypoints,
+            self._lap_adapt_cfg,
+            max_speed=self.config.MAX_SPEED,
+            min_speed=self.config.MIN_SPEED,
+            max_accel=self.config.MAX_ACCEL,
+            min_accel=self.config.MIN_ACCEL,
+        )
+        self.waypoints = adapter.current_waypoints.copy()
+        self.course = make_course(self.waypoints)
+        self._lap_apply_srv = self.create_service(
+            Trigger, '/mppi/lap_adapter/apply_update', self._srv_lap_apply)
+        self._lap_rollback_srv = self.create_service(
+            Trigger, '/mppi/lap_adapter/rollback', self._srv_lap_rollback)
+        self._lap_reset_srv = self.create_service(
+            Trigger, '/mppi/lap_adapter/reset', self._srv_lap_reset)
+        self._lap_auto_srv = self.create_service(
+            SetBool, '/mppi/lap_adapter/set_auto_update', self._srv_lap_auto)
+        self.get_logger().info(
+            f'Lap adapter enabled (auto_update={self._lap_adapt_cfg.auto_update}, '
+            f'initial_alat={self._lap_adapt_cfg.initial_alat:.2f} m/s^2)')
+        return adapter
+
+    def _apply_course_waypoints(self, new_waypoints):
+        self.waypoints = np.asarray(new_waypoints, dtype=np.float32).copy()
+        self.course = make_course(self.waypoints)
+        if self._async_planner is not None:
+            self._async_planner.set_course(self.course)
+        if hasattr(self, 'waypoints_publisher'):
+            self.waypoints_marker = self._waypoints_marker()
+            self._republish_waypoints()
+
+    def _srv_lap_apply(self, request, response):
+        del request
+        try:
+            waypoints, _ = self.lap_adapter.apply_pending()
+        except ValueError as exc:
+            response.success = False
+            response.message = str(exc)
+            return response
+        self._apply_course_waypoints(waypoints)
+        response.success = True
+        response.message = f'Applied lap {self.lap_adapter.lap_count} update'
+        return response
+
+    def _srv_lap_rollback(self, request, response):
+        del request
+        try:
+            waypoints, _ = self.lap_adapter.rollback()
+        except ValueError as exc:
+            response.success = False
+            response.message = str(exc)
+            return response
+        self._apply_course_waypoints(waypoints)
+        response.success = True
+        response.message = f'Rolled back course (history depth {len(self.lap_adapter.history)})'
+        return response
+
+    def _srv_lap_reset(self, request, response):
+        del request
+        self.lap_adapter.reset()
+        self._apply_course_waypoints(self.lap_adapter.current_waypoints)
+        response.success = True
+        response.message = 'Reset lap adapter to initial course'
+        return response
+
+    def _srv_lap_auto(self, request, response):
+        self.lap_adapter.cfg = replace(self.lap_adapter.cfg, auto_update=bool(request.data))
+        response.success = True
+        response.message = f'lap_adapt_auto_update={self.lap_adapter.cfg.auto_update}'
+        return response
+
+    def _record_lap_step(self, observation, steer_cmd, now, min_clearance=np.inf, emergency=False):
+        if self.lap_adapter is None:
+            return
+        unmapped = None
+        if self.map_obstacles is not None:
+            if (self.map_obstacles.matcher is not None
+                    and self.map_obstacles.generation != self._lap_map_generation):
+                self.lap_adapter.set_map_field(
+                    MapDistanceField.from_map_matcher(self.map_obstacles.matcher))
+                self._lap_map_generation = self.map_obstacles.generation
+            if self.map_obstacles.last_unmapped_stamp_ns is not None:
+                age_s = (now.nanoseconds - self.map_obstacles.last_unmapped_stamp_ns) * 1e-9
+                if age_s <= self._max_scan_age_s:
+                    unmapped = self.map_obstacles.last_unmapped_points
+        x0 = observation.x0
+        speed = float(np.hypot(x0[3], x0[4]) if self.config.DYNAMICS == 'dynamic' else x0[3])
+        proposal = self.lap_adapter.record_step(
+            now.nanoseconds * 1e-9,
+            x0[:2],
+            speed,
+            steer_cmd,
+            max(abs(self.config.MIN_STEER), abs(self.config.MAX_STEER)),
+            min_clearance=min_clearance,
+            emergency=emergency,
+            unmapped_points=unmapped,
+        )
+        if proposal is None:
+            return
+        s = proposal.summary
+        self.get_logger().info(
+            f'Lap {s.lap_index} complete in {s.lap_time_s:.2f}s '
+            f'(clean={s.clean_bins}, struggle={s.struggling_bins}, unmapped={s.unmapped_bins}, '
+            f'max_cte={s.max_lateral_error:.2f}m, min_clr={s.min_clearance:.2f}m, '
+            f'rolled_back={proposal.rolled_back})')
+        if proposal.rolled_back or self.lap_adapter.cfg.auto_update:
+            self._apply_course_waypoints(self.lap_adapter.current_waypoints)
 
     def _publish_waypoints(self):
         """Publish the course now and once per second with a fresh stamp.
@@ -1596,10 +1718,10 @@ class MPPI(Node):
 
     def _create_map_obstacle_debug(self):
         """Keep optional CPU perception outside the collision/compute path."""
-        if not self.publish_occupancy_grid_enabled:
+        if not (self.publish_occupancy_grid_enabled or self._lap_adapt_cfg.enabled):
             return None
         from map_obstacle_debug import MapObstacleDebug
-        return MapObstacleDebug(self)
+        return MapObstacleDebug(self, publish_markers=self.publish_occupancy_grid_enabled)
 
     def scan_callback(self, msg):
         self._check_sensor_clock(self.get_clock().now())
@@ -1765,9 +1887,12 @@ class MPPI(Node):
                     planning.x0, states, controls, self._last_tracker_action, target, corridor)
         except (RuntimeError, ValueError) as exc:
             self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
+            self._record_lap_step(observation, 0.0, now, emergency=True)
             with self.profiler.measure('host.stop_publish'):
                 self._publish_stop(now)
             return result
+        min_clr = float(corridor[1][0]) if corridor is not None else np.inf
+        self._record_lap_step(observation, tracked[0][1], now, min_clearance=min_clr)
         with self.profiler.measure('host.feedback_upload'):
             self._last_tracker_action = tracked[0].copy()
             self._feed_back_smoothed(tracked, corridor)
@@ -1878,18 +2003,15 @@ class MPPI(Node):
             self._last_tracked_mono = solve_mono
             self._consecutive_mpc_fallbacks = 0
         except (RuntimeError, ValueError) as exc:
-            fallback_action = self._fallback_async_action(solve_mono)
-            if fallback_action is not None:
-                tracked = fallback_action
-                self._async_stats.fallbacks += 1
-                k0, first_invalid = 0, None
-            else:
-                self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
-                self._async_stats.fallbacks += 1
-                with self.profiler.measure('host.stop_publish'):
-                    self._publish_stop(now)
-                return
+            self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
+            self._async_stats.fallbacks += 1
+            self._record_lap_step(observation, 0.0, now, emergency=True)
+            with self.profiler.measure('host.stop_publish'):
+                self._publish_stop(now)
+            return
 
+        min_clr = float(corridor[1][0]) if corridor is not None else np.inf
+        self._record_lap_step(observation, tracked[0][1], now, min_clearance=min_clr)
         self._last_tracker_action = tracked[0].copy()
         self._last_tracker_action_mono = time.monotonic()
         if self._last_mpc_solve_mono is not None:
@@ -1990,8 +2112,10 @@ class MPPI(Node):
         if not feasible:
             self.get_logger().warning(
                 'No model-feasible MPPI trajectory; stopping', throttle_duration_sec=1.0)
+            self._record_lap_step(observation, 0.0, now, emergency=True)
             self._publish_stop(now)
             return
+        self._record_lap_step(observation, action[1], now)
         self._publish_drive(action, observation.x0, now)
         if self.publish_selected_paths_enabled:
             path_xy = jax.device_get(result.path_xy)

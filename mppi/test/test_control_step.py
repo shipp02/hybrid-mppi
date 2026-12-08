@@ -24,7 +24,7 @@ def load_controller():
     allowed = {'collections', 'dataclasses', 'functools', 'typing', 'time', 'threading',
                'jax', 'jax.numpy', 'numpy', 'utils', 'occupancy_grid', 'controller_config',
                'dynamic_bicycle', 'selected_path_publisher', 'os', 'quintic_spline',
-               'corridor', 'stage_profiler'}
+               'corridor', 'stage_profiler', 'lap_adapter'}
     tree.body = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))
                  or isinstance(node, ast.ImportFrom) and node.module in allowed
