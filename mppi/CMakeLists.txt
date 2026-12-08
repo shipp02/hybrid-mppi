@@ -57,7 +57,7 @@ install(DIRECTORY launch
 )
 
 # Install car parameters from the repository-level config directory.
-install(FILES ../config/car_config.yaml
+install(FILES ../config/car_config.yaml ../config/car_config_lap_adapt.yaml
   DESTINATION share/${PROJECT_NAME}/config
 )
 
