@@ -42,7 +42,21 @@ export PYTHONPATH="$ACADOS_SOURCE_DIR/interfaces/acados_template:$deps${PYTHONPA
 solver=$(mktemp -d)
 out=../reports/kinematic-bag-analysis
 ../../venv/bin/python tools/sim_kinematic_corridor.py --config ../run-logs/*182957*/car_config.yaml \
-  --solver "$solver" --generate --seed 0 --output "$out/closed-loop-0.png"
+  --solver "$solver" --generate --historical-ablation --seed 0 --output "$out/closed-loop-0.png"
 # Reuse same native binary: omit --generate, change --seed 1 / --seed 2.
 # Stress variants: --seconds 12 --speed 3.5; or --seconds 12 --delay 0.12 / 0.24.
 ```
+
+## Follow-up: preserve free corridor optimization, replay only steering
+
+The current async path no longer calls `compensate_delay`. `steering_delay_s: 0` uses the measured state. Positive values replay timestamped **published** steering commands over the exact delay window, holding measured speed constant. Both MPPI and acados then plan from the forecast pose, without another delay prefix. No rear-axle transform or route-pose objective is added. Scans remain at their acquisition pose. This assumes steering follows the published command after dead time; it cannot observe mux overrides, servo position, tire slip, or PF latency. The example async car profile leaves the feature off pending validation.
+
+Omit `--historical-ablation` from the command above to compare the recorded last-action predictor, zero prediction, and the production history predictor. `--delay` controls plant dead time; `--predict-delay` independently controls assumed dead time (both default 0.18 s). On the 3.0 m/s request, `corridor_q=0.5`, seeds 0/1/2:
+
+| Prediction | Peak absolute heading error (degrees) | First rejection (s) |
+|---|---|---|
+| Recorded 30 ms, last action | 37.4 / 46.1 / 31.5 | 2.43 / 2.27 / 2.16 |
+| None | 64.5 / 33.7 / 36.3 | 3.29 / 2.48 / 2.43 |
+| Steering history 180 ms | 14.3 / 25.3 / 23.4 | 3.67 / 2.32 / 2.16 |
+
+All nine runs ended on an invalid starting radius. Peaks cover unequal durations (traces end at first rejection). At 3.5 m/s **request**, seed 0 with history ended on solver status 4 at 1.78 s and 1.36 m/s peak wheel speed, not a successful high-speed run. Steering-history support is implemented, not a demonstrated fix for corridor feasibility. Next compare measured vs predicted clearance, aligned ball zero, and native QP status before the first failure; keep stop behavior intact.

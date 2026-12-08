@@ -94,7 +94,7 @@ ros2 launch hybrid_mppi car_launch.py \
 
 ## Phase 2: MPPI (kinematic) + acados MPC on a separate thread (`corridor_async: true`)
 
-Config: `config/car_config_kinematic_async_mpc.yaml` (`dynamics: kinematic`, `tracker: acados`, `tracker_reference: corridor`, `corridor_async: true`, `corridor_mpc_rate_hz: 50.0`, `delay_compensation: 0.03`).
+Config: `config/car_config_kinematic_async_mpc.yaml` (`dynamics: kinematic`, `tracker: acados`, `tracker_reference: corridor`, `corridor_async: true`, `corridor_mpc_rate_hz: 50.0`, `steering_delay_s: 0.0`).
 
 ### Step 2A — Stationary / low-speed dry run (`1.5 m/s`)
 Before full speed, verify the solver loads (`AcadosTracker` matches `acados_ocp.json`), background MPPI starts, and 50 Hz MPC solves succeed without `fallbacks` or `tail_clamps`:
@@ -127,7 +127,7 @@ ros2 launch hybrid_mppi car_launch.py \
 **Tuning guide for Phase 2:**
 - **Steering oscillation / twitchiness:**
   - Increase `corridor_steer_rate_weight` from `10.0` -> `50.0` -> `100.0` -> `200.0` (200.0 is used in `levine_launch.py` / `spielberg_launch.py` at 6 m/s).
-  - Tune `delay_compensation` (`0.0` to `0.05` s) if turn-in is consistently early or late.
+  - Async MPC ignores `delay_compensation`. To test a measured command-to-wheel dead time, set `steering_delay_s` in the loaded YAML; compare against zero in closed loop first. See [steering-history ablation](kinematic-closed-loop.md#follow-up-preserve-free-corridor-optimization-replay-only-steering).
 - **Frequent `Tracker rejected command` / `fallbacks > 0`:**
   - Check whether `r[0] <= 0` (`Invalid corridor: non-positive radius at horizon start`) occurs when the car hugs a wall closer than `obstacle_inflation` (`0.22 m`).
   - Check `mpc_ms` vs `20 ms` budget and whether `odom_age_ms` spikes.
