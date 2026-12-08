@@ -87,7 +87,7 @@ def parse():
 
 def main():
     a = parse()
-    cfg, inflation, clearance_range = load_config(a.config)
+    cfg, grid_parameters = load_config(a.config)
     if a.max_speed is not None:
         cfg = replace(cfg, MAX_SPEED=a.max_speed)
     for kv in a.set:
@@ -234,8 +234,7 @@ def main():
         return rng.astype(np.float32)
 
     # controller
-    grid = c.og.OccupancyGrid.create(width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
-                                     inflation_radius=inflation, distance_cap=inflation + clearance_range)
+    grid = c.og.OccupancyGrid.create(num_beams=811, **c.obstacle_grid_settings(**grid_parameters, cfg=cfg))
     state = c.ControllerState(jax.random.PRNGKey(a.seed), jnp.zeros((cfg.H, cfg.NU)),
                               jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))
     nd = cfg.steering_delay_steps
@@ -290,7 +289,7 @@ def main():
             state, grid = result.state, result.grid
             replaced += bool(result.one_side)
             accel, steer = (float(v) for v in result.action)
-            setpoint, speed = c.speed_command(setpoint, pose[3], accel, cfg)
+            setpoint, speed = c.speed_command(setpoint, pose[3], accel, period, cfg)
             if nd:
                 sent.record(int(round((t + a.compute) * 1e9)), steer)
             pending.append((t + a.compute + a.act_delay, steer, speed))

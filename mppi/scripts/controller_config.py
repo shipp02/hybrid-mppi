@@ -28,6 +28,12 @@ class MPPIConfig:
     OBSTACLE_WEIGHT: float = 10.0  # scale of the blocked-cell penalty
     CLEARANCE_WEIGHT: float = 0.0  # cost of coming near obstacles/walls (inside distance_cap)
     STOP_MARGIN: float = 0.3  # brake to stop this far before an obstacle on the plan [m]
+    # A rollout keeps the grid's inflation plus this x its own speed squared clear of
+    # obstacles [m per (m/s)^2]: the room a car needs to straighten out a pose or
+    # steering error grows like its braking distance, with the square of the speed, so
+    # the margin of the slow bends stays and a fast straight gets more. A rollout can
+    # pass closer by passing slower. 0 = the same margin at every speed.
+    OBSTACLE_MARGIN_GROWTH: float = 0.0
 
     # Vehicle
     WB: float = 0.333  # wheelbase [m]
@@ -96,6 +102,8 @@ class MPPIConfig:
             raise ValueError('clearance_weight must be finite and nonnegative')
         if not math.isfinite(self.STOP_MARGIN) or self.STOP_MARGIN < 0:
             raise ValueError('stop_margin must be finite and nonnegative')
+        if not math.isfinite(self.OBSTACLE_MARGIN_GROWTH) or self.OBSTACLE_MARGIN_GROWTH < 0:
+            raise ValueError('obstacle_margin_growth must be finite and nonnegative')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
         for name in ('OPPONENT_FRONT', 'OPPONENT_REAR', 'OPPONENT_HALF_WIDTH'):

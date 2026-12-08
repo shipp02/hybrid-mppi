@@ -209,6 +209,25 @@ def clearance_along(states, grid, cfg, opponent_poses=None):
     return jnp.minimum(clearance, distance_to_opponent(states, opponent_poses, cfg))
 
 
+def obstacle_margin(speed, grid, cfg):
+    """How far the pose point keeps from obstacles at this speed [m]."""
+    return grid.spec.inflation_radius + cfg.OBSTACLE_MARGIN_GROWTH * speed ** 2
+
+
+def depth_in_margin(states, clearance, grid, cfg):
+    """How deep each state (H, NX) is inside the margin it should keep at its speed [m]; 0 = clear."""
+    return jnp.maximum(obstacle_margin(states[:, 3], grid, cfg) - clearance, 0.0)
+
+
+def obstacle_grid_settings(inflation, clearance_range, forward, cfg):
+    """The local obstacle grid: `forward` metres ahead of the car, and the distance to a
+    scan hit known as far as any rollout asks: its margin at MAX_SPEED and the soft push
+    of clearance_range beyond it."""
+    return dict(width=3.0, height=forward + 1.0, middle=(1.5, 1.0), resolution=0.05,
+                inflation_radius=inflation,
+                distance_cap=inflation + cfg.OBSTACLE_MARGIN_GROWTH * cfg.MAX_SPEED ** 2 + clearance_range)
+
+
 def expected_poses(opponent):
     """Where the rollouts take the opponent to be: it keeps its speed. None without one."""
     return None if opponent is None else opponent.poses
@@ -266,19 +285,18 @@ def cost_components(X, U, ref, cfg, grid, route=None, opponent=None):
                       - cfg.PROGRESS_WEIGHT * X[1:, 3] * jnp.cos(yaw_error))
     tracking = q_lateral * lateral ** 2 + q_yaw * yaw_error ** 2 + speed_cost
 
-    # Obstacles: a penalty for each step inside an inflated zone, larger near the car
-    # and deeper inside the zone (so samples that leave the zone sooner are preferred).
+    # Obstacles: a penalty for each step inside the margin, larger near the car
+    # and deeper inside the margin (so samples that leave it sooner are preferred).
     local_traj = trajectory_to_car_frame(X[1:], X[0, 0], X[0, 1], X[0, 2])
     local_xy = jnp.concatenate((jnp.zeros((1, 2)), local_traj[:, :2]), axis=0)
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(local_xy, axis=0), axis=1))
     clearance = clearance_along(X[1:], grid, cfg, expected_poses(opponent))
-    depth = jnp.maximum(grid.spec.inflation_radius - clearance, 0.0)
-    blocked = clearance < grid.spec.inflation_radius
-    obstacle = cfg.OBSTACLE_WEIGHT * jnp.where(blocked, 10.0 / (1.0 + path_dist) * (1.0 + 20.0 * depth), 0.0)
-    # Soft push away from anything closer than distance_cap.
-    spec = grid.spec
-    nearness = jnp.clip((spec.distance_cap - clearance)
-                        / (spec.distance_cap - spec.inflation_radius), 0.0, 1.0)
+    depth = depth_in_margin(X[1:], clearance, grid, cfg)
+    obstacle = cfg.OBSTACLE_WEIGHT * jnp.where(depth > 0, 10.0 / (1.0 + path_dist) * (1.0 + 20.0 * depth), 0.0)
+    # Soft push away from anything within push_range of the margin.
+    push_range = grid.spec.distance_cap - obstacle_margin(cfg.MAX_SPEED, grid, cfg)
+    beyond_margin = clearance - obstacle_margin(X[1:, 3], grid, cfg)
+    nearness = jnp.clip(1.0 - beyond_margin / push_range, 0.0, 1.0)
     return dict(tracking=tracking, obstacle=obstacle,
                 clearance=cfg.CLEARANCE_WEIGHT * nearness ** 2, depth=depth)
 
@@ -355,10 +373,10 @@ DEPTH_TOLERANCE = 0.02  # [m] depths this close count as equal (the grid has 5 c
 
 
 def plan_depth(U, x0, cfg, grid, steering_prefix=None, opponent=None):
-    """How deep the rollout of U goes into an inflated obstacle zone [m]; 0 if it stays clear."""
+    """How deep the rollout of U goes into the margin around obstacles [m]; 0 if it stays clear."""
     nominal = simulate(x0, U, cfg, steering_prefix)
     clearance = clearance_along(nominal[1:], grid, cfg, expected_poses(opponent))
-    return jnp.max(jnp.maximum(grid.spec.inflation_radius - clearance, 0.0))
+    return jnp.max(depth_in_margin(nominal[1:], clearance, grid, cfg))
 
 
 def plan_collides(U, x0, cfg, grid, steering_prefix=None, opponent=None):
@@ -760,25 +778,32 @@ def config_value(name, default, value):
     return type(default)(value)
 
 
-def kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, cfg):
-    """Next speed setpoint: the planned acceleration integrated on the last setpoint.
+def kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, elapsed, cfg):
+    """Next speed setpoint: the planned acceleration integrated on the last setpoint over
+    `elapsed`, the time since that setpoint [s].
+
+    The time is the measured one, not the nominal period: the car's loop took 33 ms where
+    25 ms were planned, and a setpoint stepped by accel x 25 ms each time sped up and
+    braked at 76 % of the plan. The car reached the bend after the straight 0.1-0.2 m/s
+    too fast and ran 0.8 m wide (race, 2026-12-06).
 
     Integrating on the measured speed stalls at rest: accel * DT (at most 0.15 m/s) is
     too little for the motor to start the car, so the measured speed never rises. The
     lead limit keeps the setpoint near the real speed when the car is blocked or slips.
     """
-    setpoint = min(previous_setpoint + accel * cfg.control_period, measured_speed + cfg.MAX_SPEED_LEAD)
+    setpoint = min(previous_setpoint + accel * elapsed, measured_speed + cfg.MAX_SPEED_LEAD)
     return float(np.clip(setpoint, cfg.MIN_SPEED, cfg.MAX_SPEED))
 
 
-def speed_command(previous_setpoint, measured_speed, accel, cfg):
-    """(setpoint to remember, speed to publish) for the planned acceleration.
+def speed_command(previous_setpoint, measured_speed, accel, elapsed, cfg):
+    """(setpoint to remember, speed to publish) for the planned acceleration, `elapsed`
+    seconds after the previous setpoint.
 
     Full braking publishes zero: the motor then brakes at about 3.3 m/s^2, harder
     than a setpoint ramped down at MIN_ACCEL. The remembered setpoint follows the
     measured speed meanwhile, so the next normal command continues from there.
     """
-    setpoint = kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, cfg)
+    setpoint = kinematic_speed_setpoint(previous_setpoint, measured_speed, accel, elapsed, cfg)
     if accel <= cfg.MIN_ACCEL + 1e-3:
         return min(setpoint, float(measured_speed)), 0.0
     return setpoint, setpoint
@@ -917,15 +942,10 @@ class MPPI(Node):
         self.declare_parameter('obstacle_inflation', 0.22)
         self.declare_parameter('clearance_range', 0.25)
         self.declare_parameter('lidar_forward_offset', 0.0)
-        inflation = float(self.get_parameter('obstacle_inflation').value)
-        self._grid_settings = dict(
-            width=3.0,
-            height=float(self.get_parameter('grid_forward').value) + 1.0,
-            middle=(1.5, 1.0),
-            resolution=0.05,
-            inflation_radius=inflation,
-            distance_cap=inflation + float(self.get_parameter('clearance_range').value),
-        )
+        self._grid_settings = obstacle_grid_settings(
+            float(self.get_parameter('obstacle_inflation').value),
+            float(self.get_parameter('clearance_range').value),
+            float(self.get_parameter('grid_forward').value), self.config)
         self.grid = None
         self._grid_frames = None
 
@@ -1296,7 +1316,7 @@ class MPPI(Node):
         self.grid = result.grid
         self._publish_occupancy_grid(observation, now)
         self._publish_opponent(observation.opponent, now)
-        self._publish_drive(action, observation.x0, now)
+        self._publish_drive(action, observation.x0, float(observation.elapsed), now)
         if path_xy is not None:
             self.path_publisher.history.try_record(path_xy, now.nanoseconds)
         self._publish_top_paths(result.top_paths, now)
@@ -1322,13 +1342,13 @@ class MPPI(Node):
         self.last_debug_export = current
         self.path_publisher.top_paths.try_record(jax.device_get(top_paths), now.nanoseconds)
 
-    def _publish_drive(self, action, x0, now):
+    def _publish_drive(self, action, x0, elapsed, now):
         drive_msg = AckermannDriveStamped()
         drive_msg.header.stamp = now.to_msg()
         drive_msg.drive.steering_angle = float(action[1])
 
         self._speed_setpoint, speed = speed_command(
-            self._speed_setpoint, x0[3], float(action[0]), self.config)
+            self._speed_setpoint, x0[3], float(action[0]), elapsed, self.config)
         drive_msg.drive.speed = float(speed)
         self._send_drive_command(drive_msg)
 

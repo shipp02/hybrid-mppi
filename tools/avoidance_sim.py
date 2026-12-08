@@ -33,7 +33,7 @@ BOX_HALF = 0.15
 
 
 def load_config(path):
-    """MPPIConfig and obstacle inflation from a car_config.yaml."""
+    """MPPIConfig and the obstacle grid's parameters from a car_config.yaml."""
     params = yaml.safe_load(Path(path).read_text())['mppi_node']['ros__parameters']
     values = {}
     for field in c.tunable_config_fields():
@@ -41,7 +41,9 @@ def load_config(path):
         if name in params:
             values[field.name] = c.config_value(name, field.default, params[name])
     cfg = replace(c.MPPIConfig(), **values)
-    return cfg, float(params.get('obstacle_inflation', 0.22)), float(params.get('clearance_range', 0.25))
+    return cfg, dict(inflation=float(params.get('obstacle_inflation', 0.22)),
+                     clearance_range=float(params.get('clearance_range', 0.25)),
+                     forward=float(params.get('grid_forward', 6.0)))
 
 
 def lidar(x, y, yaw, box, wall):
@@ -93,14 +95,12 @@ def loop_course(speed, step=0.05, radius=10.0):
     return np.column_stack((xy, np.arctan2(d[:, 1], d[:, 0]), 0 * xy[:, 0] + speed)).astype(np.float32)
 
 
-def drive_past_box(cfg, inflation, clearance_range, box, wall, speed, seed, pose_noise=0.0, start_speed=None,
+def drive_past_box(cfg, grid_parameters, box, wall, speed, seed, pose_noise=0.0, start_speed=None,
                    appear=None, max_steps=250):
     """Returns (passed, smallest body gap, lateral position at the box, steering reversals,
     speed at the box)."""
     course = c.make_course(loop_course(speed))
-    grid = c.og.OccupancyGrid.create(
-        width=3.0, height=7.0, middle=(1.5, 1.0), resolution=0.05, num_beams=811,
-        inflation_radius=inflation, distance_cap=inflation + clearance_range)
+    grid = c.og.OccupancyGrid.create(num_beams=811, **c.obstacle_grid_settings(**grid_parameters, cfg=cfg))
     state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, cfg.NU)),
                               jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU)))
     x = np.array([0.0, 0.0, 0.0, speed if start_speed is None else start_speed], np.float32)
@@ -149,15 +149,15 @@ def main():
                         help='std of the localization error [m]; the yaw gets half of it in rad')
     args = parser.parse_args()
 
-    cfg, inflation, clearance_range = load_config(args.config)
+    cfg, grid_parameters = load_config(args.config)
     cfg = replace(cfg, MAX_SPEED=max(cfg.MAX_SPEED, args.speed))
-    print(f'inflation {inflation} m, q {cfg.Q}, steering delay {cfg.steering_delay_steps * cfg.DT:.2f} s, '
+    print(f'inflation {grid_parameters["inflation"]} m + {cfg.OBSTACLE_MARGIN_GROWTH} x speed^2, grid {grid_parameters["forward"]} m ahead, q {cfg.Q}, steering delay {cfg.steering_delay_steps * cfg.DT:.2f} s, '
           f'box {args.box_left:+.2f} m from route at {args.box_ahead} m, corridor +-{args.wall} m, '
           f'{args.speed} m/s, pose noise {args.pose_noise} m')
     passed = 0
     for seed in range(args.seeds):
         ok, gap, side, reversals, box_speed = drive_past_box(
-            cfg, inflation, clearance_range, (args.box_ahead, args.box_left), args.wall, args.speed, seed,
+            cfg, grid_parameters, (args.box_ahead, args.box_left), args.wall, args.speed, seed,
             args.pose_noise, args.start_speed, args.appear)
         passed += ok and gap > 0
         verdict = 'passed' if ok and gap > 0 else 'CONTACT' if gap <= 0 else 'stopped'
