@@ -48,6 +48,7 @@ install(PROGRAMS
   scripts/quintic_spline.py
   scripts/corridor.py
   scripts/lap_adapter.py
+  scripts/lap_proposal_visualization.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

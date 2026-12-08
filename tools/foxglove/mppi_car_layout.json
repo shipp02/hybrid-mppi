@@ -21,6 +21,7 @@
         "/map": { "visible": true, "colorMode": "map" },
         "/scan": { "visible": true, "pointSize": 4, "colorMode": "flat", "flatColor": "#ff5a5aff" },
         "/mppi/waypoints": { "visible": true },
+        "/mppi/lap_adapter/proposal": { "visible": true },
         "/mppi/selected_paths": { "visible": true },
         "/mppi/top_paths": { "visible": true },
         "/mppi/occupancy_grid": {

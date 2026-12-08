@@ -1482,6 +1482,9 @@ class MPPI(Node):
             Trigger, '/mppi/lap_adapter/reset', self._srv_lap_reset)
         self._lap_auto_srv = self.create_service(
             SetBool, '/mppi/lap_adapter/set_auto_update', self._srv_lap_auto)
+        from lap_proposal_visualization import LapProposalVisualization
+        self._lap_proposal_visualization = LapProposalVisualization(
+            self, adapter, self.get_parameter('path_frame').value)
         self.get_logger().info(
             f'Lap adapter enabled (auto_update={self._lap_adapt_cfg.auto_update}, '
             f'initial_alat={self._lap_adapt_cfg.initial_alat:.2f} m/s^2)')
