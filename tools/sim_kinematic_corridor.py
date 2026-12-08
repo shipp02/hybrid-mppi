@@ -164,20 +164,28 @@ class CommandPredictor:
         return state + np.array([dt*speed*np.cos(mid), dt*speed*np.sin(mid), turn, 0])
 
 
-def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=False, route_cost=False):
+def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=False, route_cost=False,
+               history_delay=None):
     plant = Plant(cfg, lag)
     planner = Planner(cfg, params, route, laser, args.seed)
     tracker_type = RouteTracker if route_cost else AcadosTracker
     tracker = tracker_type(replace(cfg, CORRIDOR_STEER_RATE_WEIGHT=weight),
         max_steer_rate=params['tracker_max_steer_rate'], export_directory=args.solver, generate=generate)
     predictor = CommandPredictor(cfg, args.predict_delay)
+    history_cfg = replace(cfg, STEERING_DELAY_S=history_delay or 0.)
+    history = c.SentSteeringHistory(history_cfg.steering_delay_steps, cfg.DT, history_delay or 0.)
     previous, logs = np.zeros(2), []
     # On car dt_cmd measures solve-start minus previous publish, not start-to-start.
     dt_cmd = PERIOD-0.014
     for tick in range(int(args.seconds/PERIOD)):
         pose = plant.observe()
-        predicted = (predictor.forecast(pose, previous, tick*PERIOD) if forecast
-                     else c.compensate_delay(pose, previous, cfg))
+        stamp_ns = round(tick*PERIOD*1e9)
+        if history_delay is not None:
+            predicted = history.predict_at_actuation(pose, stamp_ns, history_cfg)
+        elif forecast:
+            predicted = predictor.forecast(pose, previous, tick*PERIOD)
+        else:
+            predicted = c.compensate_delay(pose, previous, cfg)  # recorded baseline
         snapshot = planner.latest(tick, pose, predicted)
         if snapshot is not None:
             try:
@@ -185,6 +193,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
             except (ValueError, RuntimeError) as exc:
                 return np.asarray(logs), f'first rejection at {tick*PERIOD:.2f}s: {exc}'
         logs.append(tracking_sample(pose, route, tick*PERIOD, previous[1]))
+        history.record(stamp_ns, previous[1])
         plant.advance(tick*PERIOD, previous, dt_cmd)
     return np.asarray(logs), 'completed'
 
@@ -192,17 +201,24 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
 def run_suite(args):
     params = yaml.safe_load(args.config.read_text())['mppi_node']['ros__parameters']
     base, _, _ = load_config(args.config)
-    cfg = replace(base, MAX_SPEED=3.5, STEERING_CURVATURE_GAIN=params['steering_curvature_gain'])
+    # Forecast-mode horizons start at actuation; no second rollout prefix.
+    cfg = replace(base, MAX_SPEED=3.5, STEERING_DELAY_S=0.,
+                  STEERING_CURVATURE_GAIN=params['steering_curvature_gain'])
     route = np.loadtxt(ROOT/'mppi/waypoints/levine_real_smooth.csv', delimiter=',', skiprows=1)
     route[:, 3] = args.speed
     laser = LaserMap(args.map)
     fig, axes = plt.subplots(4, 1, sharex=True, layout='constrained', figsize=(9, 8))
-    cases = [(0, 10, False, False), (args.delay, 10, False, False), (args.delay, args.weight, False, False),
-             (args.delay, 10, True, False), (args.delay, 10, False, True), (args.delay, 10, True, True)]
-    for index, (lag, weight, forecast, route_cost) in enumerate(cases):
+    cases = [(args.delay, 10, False, False, delay) for delay in (None, 0., args.predict_delay)]
+    if args.historical_ablation:
+        cases = [(lag, weight, forecast, route_cost, None) for lag, weight, forecast, route_cost in
+                 [(0, 10, False, False), (args.delay, 10, False, False), (args.delay, args.weight, False, False),
+                  (args.delay, 10, True, False), (args.delay, 10, False, True), (args.delay, 10, True, True)]]
+    for index, (lag, weight, forecast, route_cost, history_delay) in enumerate(cases):
         trace, status = experiment(cfg, params, route, laser, args, lag, weight,
-                                   args.generate and index == 0, forecast, route_cost)
+                                   args.generate and index == 0, forecast, route_cost, history_delay)
         label = f'delay {lag:.2f} s, weight {weight:g}' + (' + axle forecast' if forecast else '')
+        if not args.historical_ablation:
+            label += (' + legacy prediction' if history_delay is None else f' + steering history {history_delay:g} s')
         if route_cost:
             label += ' + route cost'
         peaks = np.max(np.abs(trace[:, 1:]), axis=0)
@@ -226,6 +242,7 @@ if __name__ == '__main__':
     parser.add_argument('--generate', action='store_true', help='build solver in --solver before first run')
     parser.add_argument('--speed', type=float, default=3., help='route request [m/s]')
     parser.add_argument('--delay', type=float, default=0.18, help='experimental plant steering dead time [s]')
+    parser.add_argument('--historical-ablation', action='store_true', help='repeat earlier sim-only route-cost experiments')
     parser.add_argument('--weight', type=float, default=100.)
     parser.add_argument('--predict-delay', type=float, default=0.18, help='assumed command dead time for forecast')
     parser.add_argument('--seconds', type=float, default=6.)
