@@ -36,6 +36,12 @@ class ConfigParameterTest(unittest.TestCase):
         self.assertIs(controller.config_value('cov_update', True, False), False)
         self.assertIs(controller.config_value('dynamic_feasibility_check', True, False), False)
 
+    def test_corridor_plan_age_limit_requires_finite_nonnegative_value(self):
+        self.assertEqual(controller.MPPIConfig(CORRIDOR_MAX_PLAN_AGE_S=.2).CORRIDOR_MAX_PLAN_AGE_S, .2)
+        for value in (-.1, float('nan'), float('inf')):
+            with self.subTest(value=value), self.assertRaisesRegex(ValueError, 'corridor_max_plan_age_s'):
+                controller.MPPIConfig(CORRIDOR_MAX_PLAN_AGE_S=value)
+
     def test_invalid_values_are_rejected(self):
         with self.assertRaises(ValueError):
             controller.config_value('q', (1., 2., 3., 4.), [1., 2.])

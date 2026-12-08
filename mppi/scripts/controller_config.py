@@ -66,6 +66,7 @@ class MPPIConfig:
     CORRIDOR_ASYNC: bool = False
     CORRIDOR_MPC_RATE_HZ: float = 50.0
     CORRIDOR_MAX_SHIFT_STEPS: int = 10
+    CORRIDOR_MAX_PLAN_AGE_S: float = 0.0  # >0: reject older plans; 0 preserves uncapped age
     CORRIDOR_CONTINUOUS_ALIGN: bool = False
     CORRIDOR_REEVAL_RADII: bool = False
     CORRIDOR_FALLBACK_TICKS: int = 0
@@ -129,6 +130,8 @@ class MPPIConfig:
             raise ValueError('corridor MPC weights must be finite and nonnegative')
         if not math.isfinite(self.CORRIDOR_MPC_RATE_HZ) or self.CORRIDOR_MPC_RATE_HZ <= 0:
             raise ValueError('corridor_mpc_rate_hz must be finite and positive')
+        if not math.isfinite(self.CORRIDOR_MAX_PLAN_AGE_S) or self.CORRIDOR_MAX_PLAN_AGE_S < 0:
+            raise ValueError('corridor_max_plan_age_s must be finite and nonnegative')
         if not isinstance(self.CORRIDOR_MAX_SHIFT_STEPS, int) or self.CORRIDOR_MAX_SHIFT_STEPS < 0:
             raise ValueError('corridor_max_shift_steps must be a nonnegative integer')
         if not isinstance(self.CORRIDOR_FALLBACK_TICKS, int) or self.CORRIDOR_FALLBACK_TICKS < 0:

@@ -298,6 +298,33 @@ class TrackerCorridorTest(unittest.TestCase):
         np.testing.assert_allclose(shifted_c[:, 0], [2., 3., 3., 3.])
         np.testing.assert_allclose(shifted_r, [.3, .2, .2, .2])
 
+    def test_corridor_age_limit_includes_boundary_and_rejects_older_plans(self):
+        cfg = c.MPPIConfig(H=5, DT=.05, CORRIDOR_MAX_PLAN_AGE_S=.2,
+                           CORRIDOR_MAX_SHIFT_STEPS=4)
+        states = np.column_stack((np.arange(6.), np.zeros((6, 2)), np.ones(6)))
+        controls = np.zeros((5, 2))
+        corridor = states[:, :2], np.full(6, .4)
+        for continuous in (False, True):
+            for age in (0., .1, .199, .2):
+                align_corridor_horizon(states, controls, corridor, age, cfg,
+                                       continuous=continuous)
+            with self.assertRaisesRegex(ValueError, 'Corridor plan age .* exceeds'):
+                align_corridor_horizon(states, controls, corridor,
+                                       np.nextafter(.2, np.inf), cfg, continuous=continuous)
+        # Shift clamping alone deliberately retains its old, uncapped-age behavior.
+        align_corridor_horizon(states, controls, corridor, 10.,
+                               c.replace(cfg, CORRIDOR_MAX_PLAN_AGE_S=0.))
+
+    def test_radius_reevaluation_uses_supplied_grid_snapshot(self):
+        cfg = c.MPPIConfig(H=3, CORRIDOR_MAX_PLAN_AGE_S=.2)
+        states = np.column_stack((np.arange(4.) * .05, np.zeros((4, 2)), np.ones(4)))
+        controls = np.zeros((3, 2))
+        corridor = states[:, :2], np.full(4, .5)
+        grid = (np.full((10, 10), .4), np.array([-5, -5]), .1, .2, .7, True)
+        _, _, (_, radii), _, _ = align_corridor_horizon(
+            states, controls, corridor, .1, cfg, grid_snapshot=grid)
+        np.testing.assert_allclose(radii, .2)
+
     def test_stage0_dt_cmd_updates_slew_bound_and_read_controls_check(self):
         tracker = self.tracker(MIN_ACCEL=-3., MAX_ACCEL=3., MIN_STEER=-.35, MAX_STEER=.35)
         tracker.max_steer_rate = 2.0
@@ -357,6 +384,7 @@ class NodeCorridorTest(unittest.TestCase):
     def make_node(self, reference='corridor'):
         node = object.__new__(c.MPPI)
         node.config, node.tracker_reference = c.MPPIConfig(H=2), reference
+        node.lap_adapter = None
         node.tracker = Mock()
         node.tracker.solve.return_value = np.array([[0.5, 0.1], [0.4, 0.2]])
         node._last_tracker_action = np.zeros(2)
@@ -505,7 +533,9 @@ class AsyncCorridorTest(unittest.TestCase):
 
         node = object.__new__(c.MPPI)
         node.config = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_ASYNC=True, CORRIDOR_MAX_SHIFT_STEPS=2,
+                                   CORRIDOR_MAX_PLAN_AGE_S=.2,
                                    STEERING_DELAY_S=0.075, DELAY_COMPENSATION=0.5)
+        node.lap_adapter = None
         node._steering_history = c.SentSteeringHistory(2, 0.05, 0.075)
         node._steering_history.record(1_000_000_000, 0.2)
         node.tracker_reference = 'corridor'
@@ -564,6 +594,18 @@ class AsyncCorridorTest(unittest.TestCase):
         self.assertEqual(previous.dtype, np.float32)
         np.testing.assert_allclose(previous, [1., .1])
         node._publish_stop.assert_called_once()
+
+        # A geometrically valid but expired plan must stop before invoking MPC.
+        node.tracker.solve.reset_mock()
+        node._publish_drive.reset_mock()
+        node._publish_stop.reset_mock()
+        node._async_planner.latest_plan.return_value = c.replace(snapshot, plan_mono=4.799)
+        with patch.object(c.time, 'monotonic', return_value=5.):
+            node._async_mpc_tick(types.SimpleNamespace(nanoseconds=3_000_000_000))
+        node.tracker.solve.assert_not_called()
+        node._publish_drive.assert_not_called()
+        node._publish_stop.assert_called_once()
+        self.assertIn('Corridor plan age', node.get_logger.return_value.error.call_args.args[0])
 
 
 if __name__ == '__main__':

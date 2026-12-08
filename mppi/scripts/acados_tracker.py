@@ -349,6 +349,10 @@ def align_corridor_horizon(states, controls, corridor, elapsed_s, cfg, *,
         raise ValueError('Non-finite tracker input')
     if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
         raise ValueError('Plan elapsed time must be finite and nonnegative')
+    if cfg.CORRIDOR_MAX_PLAN_AGE_S > 0.0 and elapsed_s > cfg.CORRIDOR_MAX_PLAN_AGE_S:
+        raise ValueError(
+            f'Corridor plan age {elapsed_s:.3f}s exceeds '
+            f'{cfg.CORRIDOR_MAX_PLAN_AGE_S:.3f}s limit')
     centers, radii = (np.asarray(value, dtype=float) for value in corridor)
     if centers.shape != (cfg.H + 1, 2) or radii.shape != (cfg.H + 1,):
         raise ValueError('Invalid corridor horizon dimensions')
