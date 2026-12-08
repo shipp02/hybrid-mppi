@@ -118,7 +118,7 @@ mppi_node:
     steering_offset: 0.0
     # Opt in after validating command-to-wheel dead time (not command-to-PF lag).
     # 0.0 starts both planners at the measured pose; no fixed lookahead.
-    steering_delay_s: 0.0
+    steering_delay_s: 0.15
     # Must match prebuilt acados solver (rk4).
     integrator: rk4
 
@@ -143,7 +143,7 @@ mppi_node:
     # Increase (e.g. 50.0 - 200.0) if steering oscillates under real-car servo lag.
     corridor_steer_rate_weight: 10.0
     corridor_terminal_xy_weight: 0.0
-    corridor_q: 0.0
+    corridor_q: 0.5
     corridor_yaw_weight: 1.0
     corridor_steer_weight: 1.0
     corridor_track_controls: false
