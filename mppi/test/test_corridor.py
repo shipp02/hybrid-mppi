@@ -290,6 +290,28 @@ class TrackerCorridorTest(unittest.TestCase):
         np.testing.assert_allclose(tracker._read_controls(np.zeros(2), stage0_dt=0.05)[0], [0., 0.05])
 
 
+class AsyncSteeringHistoryTest(unittest.TestCase):
+    def test_substep_reversal_and_stop_are_replayed_at_actual_publish_times(self):
+        cfg = c.MPPIConfig(DT=.05, STEERING_DELAY_S=.02)
+        history = c.SentSteeringHistory(cfg.steering_delay_steps, cfg.DT, cfg.STEERING_DELAY_S)
+        history.record(0, .2)  # active at left edge, even though published earlier
+        history.record(90_000_000, -.2)
+        history.record(95_000_000, 0.)  # stop command cancels steering when it arrives
+        measured = np.array([0., 0., 0., 2.])
+        predicted = history.predict_at_actuation(measured, 100_000_000, cfg)
+        self.assertAlmostEqual(predicted[2], 2*.005*np.tan(.2)/cfg.WB)
+        self.assertGreater(predicted[1], 0.)
+        self.assertAlmostEqual(predicted[0], .04, places=4)
+        np.testing.assert_array_equal(measured, [0., 0., 0., 2.])
+
+    def test_no_history_is_neutral_and_zero_delay_does_not_advance_pose(self):
+        cfg = c.MPPIConfig(STEERING_DELAY_S=.18)
+        history = c.SentSteeringHistory(cfg.steering_delay_steps, cfg.DT, cfg.STEERING_DELAY_S)
+        measured = np.array([1., 0., 0., 2.])
+        np.testing.assert_allclose(history.predict_at_actuation(measured, 0, cfg), [1.36, 0., 0., 2.])
+        np.testing.assert_array_equal(history.predict_at_actuation(measured, 0, c.MPPIConfig()), measured)
+
+
 class DelayCompensationTest(unittest.TestCase):
     def test_zero_delay_leaves_state(self):
         x0 = np.array([1., 2., .3, 2.])
@@ -429,10 +451,10 @@ class AsyncCorridorTest(unittest.TestCase):
             obs1 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, False)
             obs2 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, True)
             obs3 = c.ControlObservation(np.array([0., 0., 0., 1.], np.float32), None, 0.02, False)
-            planner.submit(obs1, np.zeros(2), obs1.x0, 100_000_000)
+            planner.submit(obs1, obs1.x0, 100_000_000)
             self.assertTrue(started.wait(timeout=2.0))
-            planner.submit(obs2, np.zeros(2), obs2.x0, 200_000_000)
-            planner.submit(obs3, np.zeros(2), obs3.x0, 300_000_000)
+            planner.submit(obs2, obs2.x0, 200_000_000)
+            planner.submit(obs3, obs3.x0, 300_000_000)
             release.set()
             deadline = time.monotonic() + 2.0
             while time.monotonic() < deadline:
@@ -455,7 +477,10 @@ class AsyncCorridorTest(unittest.TestCase):
         import types
 
         node = object.__new__(c.MPPI)
-        node.config = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_ASYNC=True, CORRIDOR_MAX_SHIFT_STEPS=2)
+        node.config = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_ASYNC=True, CORRIDOR_MAX_SHIFT_STEPS=2,
+                                   STEERING_DELAY_S=0.075, DELAY_COMPENSATION=0.5)
+        node._steering_history = c.SentSteeringHistory(2, 0.05, 0.075)
+        node._steering_history.record(1_000_000_000, 0.2)
         node.tracker_reference = 'corridor'
         node.tracker = Mock()
         node.tracker.solve.return_value = np.array([[1.0, 0.1], [0.5, 0.05], [0.0, 0.0]])
@@ -490,6 +515,11 @@ class AsyncCorridorTest(unittest.TestCase):
         node._async_mpc_tick(types.SimpleNamespace(nanoseconds=1_060_000_000))
         solve_args = node.tracker.solve.call_args.args
         solve_kwargs = node.tracker.solve.call_args.kwargs
+        submitted = node._async_planner.submit.call_args.args[0]
+        np.testing.assert_array_equal(solve_args[0], submitted.x0)
+        self.assertAlmostEqual(solve_args[0][2], 0.06 * np.tan(0.2) / node.config.WB)
+        np.testing.assert_array_equal(submitted.scan_pose, obs.x0[:3])
+        self.assertIsNone(submitted.steering_prefix)
         np.testing.assert_allclose(solve_args[1][:, 0], [1., 2., 3., 3.])
         self.assertLessEqual(solve_kwargs['dt_cmd'], 0.05)
         self.assertGreater(solve_kwargs['dt_cmd'], 0.0)

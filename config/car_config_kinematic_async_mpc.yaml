@@ -18,8 +18,8 @@
 #   (50 Hz), time-shifting the latest corridor snapshot by elapsed plan age.
 # - horizon (40), dt (0.05), and integrator (rk4) MUST match the prebuilt solver in
 #   mppi/generated/acados_tracker/acados_ocp.json.
-# - steering_delay_s MUST be 0.0 when tracker is acados; use delay_compensation
-#   instead to predict forward across compute/actuation delay.
+# - Optional steering_delay_s replays sent steering up to command arrival for
+#   both optimizers, leaving scans registered at their measured pose.
 mppi_node:
   ros__parameters:
 
@@ -105,7 +105,8 @@ mppi_node:
     # Passed to acados as runtime parameters; matches calibrated turning circle.
     steering_curvature_gain: 1.09245
     steering_offset: 0.0
-    # Must be 0.0 when tracker is acados; use delay_compensation below instead.
+    # Opt in after validating command-to-wheel dead time (not command-to-PF lag).
+    # 0.0 starts both planners at the measured pose; no fixed lookahead.
     steering_delay_s: 0.0
     # Must match prebuilt acados solver (rk4).
     integrator: rk4
@@ -128,5 +129,3 @@ mppi_node:
     corridor_q: 0.0
     corridor_track_controls: false
     corridor_feedback: false
-    # Forward-predict x0 [s] before MPPI & MPC solves to absorb actuation/compute lag.
-    delay_compensation: 0.03

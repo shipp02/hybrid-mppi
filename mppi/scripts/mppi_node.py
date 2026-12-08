@@ -843,9 +843,10 @@ class ControlMetricsPublisher:
 class SentSteeringHistory:
     """Retain the delay window and the command already active at its start."""
 
-    def __init__(self, steps, dt):
+    def __init__(self, steps, dt, delay_s=0.):
         self._steps = steps
         self._step_ns = round(dt * 1e9)
+        self._window_ns = max(steps * self._step_ns, round(delay_s * 1e9))
         self._commands = []
 
     def record(self, stamp_ns, steering):
@@ -856,9 +857,32 @@ class SentSteeringHistory:
             commands[-1] = (stamp_ns, steering)
         else:
             commands.append((stamp_ns, steering))
-        cutoff = stamp_ns - self._steps * self._step_ns
+        cutoff = stamp_ns - self._window_ns
         while len(commands) > 1 and commands[1][0] <= cutoff:
             commands.pop(0)
+
+    def predict_at_actuation(self, state, stamp_ns, cfg):
+        """Advance measured pose through pending steering; speed held, no frame change."""
+        start = stamp_ns - round(cfg.STEERING_DELAY_S * 1e9)
+        pose = np.array(state, dtype=float, copy=True)
+        cursor, active = start, 0.
+        for stamp, steer in self._commands:
+            if stamp > stamp_ns:
+                break
+            if stamp > cursor:
+                self._advance_pose(pose, active, (stamp - cursor) * 1e-9, cfg)
+                cursor = stamp
+            active = steer
+        self._advance_pose(pose, active, (stamp_ns - cursor) * 1e-9, cfg)
+        return pose.astype(np.float32)
+
+    @staticmethod
+    def _advance_pose(pose, steer, dt, cfg):
+        distance = pose[3] * dt
+        turn = distance * cfg.STEERING_CURVATURE_GAIN * np.tan(steer + cfg.STEERING_OFFSET) / cfg.WB
+        chord = distance * np.sinc(turn / (2 * np.pi))
+        mid = pose[2] + turn / 2
+        pose[:3] += [chord * np.cos(mid), chord * np.sin(mid), turn]
 
     def prefix_at(self, stamp_ns):
         prefix = np.zeros(self._steps, dtype=np.float32)
@@ -1000,14 +1024,13 @@ class AsyncCorridorPlanner:
         with self._condition:
             self.course = course
 
-    def submit(self, observation, last_action, scan_pose, now_ns):
+    def submit(self, observation, scan_pose, now_ns):
         """Queue latest observation without blocking; preserve unconsumed reset flags."""
-        action_copy = np.array(last_action, dtype=float, copy=True)
         pose_copy = np.asarray(scan_pose, dtype=np.float32).copy()
         with self._condition:
             if self._pending is not None and bool(self._pending[0].reset) and not bool(observation.reset):
                 observation = observation._replace(reset=np.bool_(True))
-            self._pending = (observation, action_copy, pose_copy, int(now_ns))
+            self._pending = (observation, pose_copy, int(now_ns))
             self._condition.notify()
 
     def latest_plan(self):
@@ -1043,19 +1066,17 @@ class AsyncCorridorPlanner:
             with self._condition:
                 self._latest_plan = snapshot
 
-    def _step_once(self, observation, last_action, scan_pose, now_ns):
+    def _step_once(self, observation, scan_pose, now_ns):
         plan_start = time.monotonic()
-        planning_x0 = np.asarray(
-            compensate_delay(observation.x0, last_action, self.cfg), dtype=np.float32)
         elapsed = (
             float(observation.elapsed)
             if self._last_plan_mono is None
             else float(np.clip(plan_start - self._last_plan_mono, 0.0, self.cfg.DT))
         )
-        planning = observation._replace(x0=planning_x0, elapsed=np.float32(elapsed))
+        planning = observation._replace(elapsed=np.float32(elapsed))
         with self._condition:
             course = self.course
-        reference = build_reference(planning_x0, course, self.cfg)
+        reference = build_reference(planning.x0, course, self.cfg)
         result, nominal, corridor = self._plan_fn(
             self.control_state, planning, reference, self.grid, self.cfg,
             scan_pose, export_top_paths=self._publish_top_paths)
@@ -1110,13 +1131,8 @@ class MPPI(Node):
         self.declare_parameter('tracker', 'none')
         self.declare_parameter('tracker_prebuilt_dir', '')
         self.declare_parameter('tracker_max_steer_rate', float(np.pi))
-        if self.get_parameter('tracker').value != 'none':
-            if self.config.STEERING_DELAY_S:
-                raise ValueError('steering_delay_s requires tracker:=none')
-        delay_steps = self.config.steering_delay_steps
-        self._steering_history = SentSteeringHistory(delay_steps, self.config.DT)
-        self.get_logger().info(
-            f'Steering delay: {delay_steps * self.config.DT:.3f} s ({delay_steps} rollout steps)')
+        self._steering_history = SentSteeringHistory(
+            self.config.steering_delay_steps, self.config.DT, self.config.STEERING_DELAY_S)
 
         # MPC target: 'spline' tracks the sampled reference, 'nominal' the MPPI plan
         self.declare_parameter('tracker_reference', 'spline')
@@ -1127,7 +1143,14 @@ class MPPI(Node):
             raise ValueError('tracker_reference must be spline, nominal or corridor')
         self.declare_parameter('profile_control_stages', False)
         self.profiler = StageProfiler(self.get_parameter('profile_control_stages').value)
+        if (self.config.STEERING_DELAY_S and self.get_parameter('tracker').value != 'none'
+                and not (self.config.CORRIDOR_ASYNC and self.tracker_reference == 'corridor')):
+            raise ValueError('tracker steering_delay_s requires async corridor MPC')
         self.tracker = self._create_tracker()
+        if self._is_async_corridor():
+            self.get_logger().info(f'Async steering history forecast: {self.config.STEERING_DELAY_S:.3f} s')
+            if self.config.DELAY_COMPENSATION:
+                self.get_logger().warning('delay_compensation ignored for async corridor MPC; use steering_delay_s')
         if self.tracker is not None:
             self.tracker.profiler = self.profiler
         self._last_tracker_action = np.zeros(2)
@@ -1353,7 +1376,7 @@ class MPPI(Node):
             np.zeros(self.grid.spec.num_beams, dtype=np.float32),
             np.float32(self.config.DT), np.bool_(False),
             steering_prefix=(np.zeros(self.config.steering_delay_steps, dtype=np.float32)
-                             if self.config.steering_delay_steps else None),
+                             if self.config.steering_delay_steps and not self._is_async_corridor() else None),
         )
         if self.tracker is None:
             reference = build_reference(observation.x0, self.course, self.config)
@@ -1496,7 +1519,7 @@ class MPPI(Node):
                 self.control_state,
                 self.grid,
                 self.course,
-                self.config,
+                replace(self.config, STEERING_DELAY_S=0.),  # history already applied on host
                 path_publisher=getattr(self, 'path_publisher', None),
                 publish_selected=self.publish_selected_paths_enabled,
                 publish_grid=self.publish_occupancy_grid_enabled,
@@ -1585,10 +1608,11 @@ class MPPI(Node):
 
     def _plan_for_tracker(self, planning, scan_pose):
         """One compiled dispatch: MPPI, plus the corridor in corridor mode."""
-        reference = build_reference(planning.x0, self.course, self.config)
+        cfg = replace(self.config, STEERING_DELAY_S=0.) if self._is_async_corridor() else self.config
+        reference = build_reference(planning.x0, self.course, cfg)
         if self.tracker_reference == 'corridor':
             return corridor_control_step(
-                self.control_state, planning, reference, self.grid, self.config,
+                self.control_state, planning, reference, self.grid, cfg,
                 np.asarray(scan_pose, dtype=np.float32),
                 export_top_paths=self.publish_top_paths_enabled)
         result, nominal = tracking_control_step(
@@ -1603,6 +1627,16 @@ class MPPI(Node):
             return
         self.control_state = self.control_state._replace(
             U=jnp.asarray(tracked, dtype=self.control_state.U.dtype))
+
+    def _submit_async_observation(self, planner, observation, now):
+        """Both optimizers start at command arrival; scans stay at acquisition pose."""
+        x0 = observation.x0
+        if self.config.STEERING_DELAY_S:
+            x0 = self._steering_history.predict_at_actuation(x0, now.nanoseconds, self.config)
+        scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
+        planning = observation._replace(x0=x0, steering_prefix=None, scan_pose=scan_pose)
+        planner.submit(planning, scan_pose, now.nanoseconds)
+        return planning.x0
 
     def _async_watchdog_tick(self, now):
         """Handle startup warmup, missing/stalled sensors, and 1 Hz stats in async mode."""
@@ -1621,7 +1655,7 @@ class MPPI(Node):
             self._publish_stop(now)
             return
         if snapshot is None:
-            planner.submit(observation, self._last_tracker_action, observation.x0, now.nanoseconds)
+            self._submit_async_observation(planner, observation, now)
             self._publish_stop(now)
         self._log_control_stats(time.perf_counter(), record_sample=False)
 
@@ -1632,7 +1666,7 @@ class MPPI(Node):
             return
         control_start = time.perf_counter()
         planner = self._ensure_async_planner()
-        planner.submit(observation, self._last_tracker_action, observation.x0, now.nanoseconds)
+        planning_x0 = self._submit_async_observation(planner, observation, now)
         try:
             snapshot = planner.latest_plan()
         except Exception as exc:
@@ -1651,10 +1685,6 @@ class MPPI(Node):
         dt_cmd = (
             self.config.DT if last_action_mono is None
             else float(np.clip(solve_mono - last_action_mono, 1e-4, self.config.DT))
-        )
-        planning_x0 = np.asarray(
-            compensate_delay(observation.x0, self._last_tracker_action, self.config),
-            dtype=np.float32,
         )
         try:
             states, controls, corridor, k0, first_invalid = align_corridor_horizon(
@@ -1736,7 +1766,7 @@ class MPPI(Node):
         self._sensor_reset = False
         self.last_x0 = x0.copy()
         steering_prefix = (self._steering_history.prefix_at(now.nanoseconds)
-                           if self.config.steering_delay_steps else None)
+                           if self.config.steering_delay_steps and not self._is_async_corridor() else None)
         return ControlObservation(
             x0.astype(np.float32), scan.ranges, np.float32(elapsed), np.bool_(reset),
             np.float32(scan.range_max), steering_prefix, np.float32(scan.range_min),
@@ -1804,7 +1834,7 @@ class MPPI(Node):
         self._send_drive_command(drive_msg)
 
     def _send_drive_command(self, msg):
-        publish_stamp = self.get_clock().now() if self.config.steering_delay_steps else None
+        publish_stamp = self.get_clock().now() if self.config.STEERING_DELAY_S else None
         self.drive_publisher.publish(msg)
         self._last_drive_command = np.array([msg.drive.steering_angle, msg.drive.speed])
         if publish_stamp is not None:
