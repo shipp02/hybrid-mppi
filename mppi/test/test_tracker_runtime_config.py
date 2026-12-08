@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from acados_tracker import AcadosTracker
+from acados_tracker import AcadosTracker, STAGE0_SLEW_SLACK
 from controller_config import MPPIConfig
 from stage_profiler import StageProfiler
 
@@ -35,6 +35,18 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
         # Both wider and narrower limits are legal; bounds come from runtime config.
         ocp = self.load(self.config())
         self.assertEqual(ocp.model.p.numel(), 10)
+
+    def test_shipped_solver_adds_slew_slack_only_at_stage_zero(self):
+        ocp = self.load(self.config())
+        np.testing.assert_array_equal(ocp.constraints.idxsh_0, [0])
+        # Later stage and terminal slacks remain on their ball constraints.
+        np.testing.assert_array_equal(ocp.constraints.idxsh, [1])
+        np.testing.assert_array_equal(ocp.constraints.idxsh_e, [0])
+        l1, l2 = STAGE0_SLEW_SLACK
+        for cost in (ocp.cost.zl_0, ocp.cost.zu_0):
+            np.testing.assert_array_equal(cost, [l1])
+        for cost in (ocp.cost.Zl_0, ocp.cost.Zu_0):
+            np.testing.assert_array_equal(cost, [l2])
 
     def test_changed_horizon_or_timestep_is_rejected(self):
         for override in (dict(H=41), dict(DT=.1)):

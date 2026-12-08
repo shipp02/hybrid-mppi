@@ -29,7 +29,7 @@ def generate(cfg):
 
     directory = ROOT / 'mppi/generated/acados_tracker'
     directory.mkdir(parents=True, exist_ok=True)
-    ocp = build_ocp(cfg, np.pi, directory)
+    ocp = build_ocp(cfg, np.pi, directory, slack_stage0_slew=True)
     ocp.code_gen_options.json_file = str(directory / 'acados_ocp.json')
     AcadosOcpSolver.generate(ocp)
     remove_obsolete_entrypoints(directory, ocp.name)
