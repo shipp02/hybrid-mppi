@@ -160,6 +160,8 @@ mppi_node:
     # ros2 service call /mppi/lap_adapter/rollback std_srvs/srv/Trigger
     # ros2 service call /mppi/lap_adapter/reset std_srvs/srv/Trigger
     lap_adapt_enabled: true
+    lap_adapt_max_sample_gap_s: 0.25
+    lap_adapt_output_csv: ''
     lap_adapt_auto_update: false
     lap_adapt_adapt_geometry: false
     lap_adapt_adapt_speed: true

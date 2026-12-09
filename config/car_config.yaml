@@ -263,6 +263,8 @@ mppi_node:
     # ------------------------------------------------------------ lap adaptation
     # Opt-in online raceline & speed adaptation across laps.
     lap_adapt_enabled: false
+    lap_adapt_max_sample_gap_s: 0.25
+    lap_adapt_output_csv: ''
     lap_adapt_auto_update: true
     lap_adapt_adapt_geometry: true
     lap_adapt_adapt_speed: true

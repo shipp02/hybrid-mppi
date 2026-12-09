@@ -24,6 +24,8 @@ import shlex
 import shutil
 import subprocess
 
+import yaml
+
 from ament_index_python.packages import get_package_share_directory
 from launch import LaunchDescription
 from launch.actions import (DeclareLaunchArgument, EmitEvent, ExecuteProcess, OpaqueFunction,
@@ -45,7 +47,8 @@ RECORDED_TOPICS = [
     '/drive', '/teleop', '/ackermann_cmd', '/joy', '/sensors/core',
     '/mppi/waypoints', '/mppi/selected_paths', '/mppi/top_paths', '/mppi/best_path_costs',
     '/mppi/occupancy_grid', '/mppi/map_obstacles', '/mppi/corridor',
-    '/mppi/lap_adapter/proposal',
+    '/mppi/lap_adapter/proposal', '/mppi/lap_adapter/telemetry',
+    '/mppi/lap_adapter/waypoints', '/mppi/lap_adapter/active_course',
     *(f'/mppi/metrics/{name}' for name in METRICS),
     '/rosout',
 ]
@@ -110,6 +113,18 @@ def shutdown_when_exits(node):
         on_exit=[EmitEvent(event=Shutdown(reason='mppi_node exited'))]))
 
 
+def lap_adapter_parameters(context):
+    """Reuse car YAML tuning while giving adaptation its own process/node name."""
+    with open(LaunchConfiguration('config_file').perform(context)) as stream:
+        config = yaml.safe_load(stream) or {}
+    parameters = {}
+    for scope in ('/**', 'mppi_node', '/mppi_node', 'lap_adapter', '/lap_adapter'):
+        parameters.update(config.get(scope, {}).get('ros__parameters', {}))
+    return {name: value for name, value in parameters.items()
+            if name == 'publish_occupancy_grid'
+            or name.startswith(('lap_adapt_', 'map_', 'cluster_', 'obstacle_marker_'))}
+
+
 def launch_controller(context):
     node = Node(
         package='hybrid_mppi',
@@ -120,9 +135,15 @@ def launch_controller(context):
         additional_env={'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'},
         parameters=[LaunchConfiguration('config_file'), command_line_overrides(context)],
     )
+    adapter = Node(
+        package='hybrid_mppi', executable='lap_adapter_node.py', name='lap_adapter',
+        output='screen', prefix=interpreter_prefix(context),
+        additional_env={'JAX_PLATFORMS': 'cpu', 'XLA_PYTHON_CLIENT_PREALLOCATE': 'false'},
+        parameters=[lap_adapter_parameters(context)],
+    )
     if LaunchConfiguration('record').perform(context).lower() != 'true':
-        return [node]
-    return [bag_recorder(create_run_directory(context)), node, shutdown_when_exits(node)]
+        return [node, adapter]
+    return [bag_recorder(create_run_directory(context)), node, adapter, shutdown_when_exits(node)]
 
 
 def generate_launch_description():

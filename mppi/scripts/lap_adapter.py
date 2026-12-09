@@ -351,6 +351,11 @@ class LapAdapter:
         self.telemetry = _TelemetryBuffer(n)
         self._reset_lap_progress()
 
+    def discard_partial_lap(self):
+        """Restart collection after missing telemetry or an activated course change."""
+        self.telemetry.reset()
+        self._reset_lap_progress()
+
     def _reset_lap_progress(self):
         self._started = False
         self._start_s = 0.0

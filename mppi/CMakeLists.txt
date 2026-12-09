@@ -4,7 +4,8 @@ project(hybrid_mppi)
 # Find dependencies
 foreach(PACKAGE
   ament_cmake
-  ament_cmake_python
+  rosidl_default_generators
+  std_msgs
   rclpy
   geometry_msgs
   nav_msgs
@@ -29,8 +30,13 @@ if(MPPI_BUILD_ACADOS)
           DESTINATION lib/${PROJECT_NAME}/acados_tracker)
 endif()
 
-# Install Python modules
-ament_python_install_package(${PROJECT_NAME})
+# Generated Python messages own hybrid_mppi namespace (previous package was empty).
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "msg/WaypointCourse.msg"
+  "msg/LapTelemetry.msg"
+  DEPENDENCIES std_msgs
+)
+ament_export_dependencies(rosidl_default_runtime)
 
 # Install Python executables
 install(PROGRAMS
@@ -48,6 +54,8 @@ install(PROGRAMS
   scripts/quintic_spline.py
   scripts/corridor.py
   scripts/lap_adapter.py
+  scripts/lap_adapter_node.py
+  scripts/lap_adapter_transport.py
   scripts/lap_proposal_visualization.py
   DESTINATION lib/${PROJECT_NAME}
 )
