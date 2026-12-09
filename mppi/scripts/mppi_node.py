@@ -957,24 +957,17 @@ def stamp_age_ms(now_ns, stamp):
 
 
 class ControlMetricsPublisher:
-    """Publish /mppi/metrics; mode/fallback counters accumulate once per control tick."""
-
-    COUNTERS = ('selected_mode_nominal', 'selected_mode_left', 'selected_mode_right',
-                'fallback_used')
+    """Publish host-side speed and latency metrics without device readback."""
     NAMES = ('route_speed', 'commanded_speed', 'measured_speed',
-             'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms') + COUNTERS
+             'compute_ms', 'period_ms', 'odom_age_ms', 'scan_age_ms')
 
     def __init__(self, node):
         self._publishers = {
             name: node.create_publisher(Float32, f'/mppi/metrics/{name}', 10)
             for name in self.NAMES}
-        self._counts = dict.fromkeys(self.COUNTERS, 0)
 
-    def publish(self, values, selection):
-        increments = jax.device_get(selection)
-        for name, increment in zip(self.COUNTERS, increments):
-            self._counts[name] += int(increment)
-        for name, value in {**values, **self._counts}.items():
+    def publish(self, values):
+        for name, value in values.items():
             self._publishers[name].publish(Float32(data=float(value)))
 
 
@@ -1081,7 +1074,6 @@ class CorridorPlanSnapshot:
     plan_mono: float
     plan_stamp_ns: int
     sequence: int
-    selection_metrics: object
     planning_ms: float
     grid_snapshot: tuple | None = None
 
@@ -1253,7 +1245,6 @@ class AsyncCorridorPlanner:
             plan_start,
             now_ns,
             self._sequence,
-            result.selection_metrics,
             planning_ms,
             grid_snapshot=grid_snapshot,
         )
@@ -1850,10 +1841,10 @@ class MPPI(Node):
         else:
             result = self._track_and_publish(observation, now)
         with self.profiler.measure('host.metrics'):
-            self._publish_metrics(observation, control_start, now, result.selection_metrics)
+            self._publish_metrics(observation, control_start, now)
         self._log_control_stats(control_start)
 
-    def _publish_metrics(self, observation, control_start, now, selection):
+    def _publish_metrics(self, observation, control_start, now):
         """Speed tracking and latency of this tick; runs before stats advance the period."""
         x0 = observation.x0
         last_start = self._last_control_start
@@ -1865,7 +1856,7 @@ class MPPI(Node):
             'period_ms': (control_start - last_start) * 1e3 if last_start is not None else float('nan'),
             'odom_age_ms': stamp_age_ms(now.nanoseconds, self._latest_odom_stamp),
             'scan_age_ms': stamp_age_ms(now.nanoseconds, self._latest_scan.stamp),
-        }, selection=selection)
+        })
 
     def _track_and_publish(self, observation, now):
         """Plan on GPU, track on CPU, then publish one command."""
@@ -2028,7 +2019,7 @@ class MPPI(Node):
         self._async_stats.record('mpc_ms', (time.perf_counter() - control_start) * 1e3)
         self._async_stats.record_shift(k0, first_invalid is not None)
         with self.profiler.measure('host.metrics'):
-            self._publish_metrics(observation, control_start, now, snapshot.selection_metrics)
+            self._publish_metrics(observation, control_start, now)
         self._log_control_stats(control_start)
 
     def _fallback_async_action(self, solve_mono):

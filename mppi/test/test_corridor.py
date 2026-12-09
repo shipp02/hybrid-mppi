@@ -565,7 +565,7 @@ class AsyncCorridorTest(unittest.TestCase):
         controls = np.zeros((3, 2))
         snapshot = c.CorridorPlanSnapshot(
             states, controls, (states[:, :2].copy(), np.full(4, 0.4)),
-            time.monotonic() - 0.06, 1_000_000_000, 1, np.array([1, 0, 0, 0]), 5.0)
+            time.monotonic() - 0.06, 1_000_000_000, 1, 5.0)
         node._async_planner = Mock()
         node._async_planner.latest_plan.return_value = snapshot
 
@@ -587,7 +587,7 @@ class AsyncCorridorTest(unittest.TestCase):
 
         bad_snapshot = c.CorridorPlanSnapshot(
             states, controls, (states[:, :2].copy(), np.array([0., 0.4, 0.4, 0.4])),
-            time.monotonic(), 2_000_000_000, 2, np.array([1, 0, 0, 0]), 5.0)
+            time.monotonic(), 2_000_000_000, 2, 5.0)
         node._async_planner.latest_plan.return_value = bad_snapshot
         node._async_mpc_tick(types.SimpleNamespace(nanoseconds=2_000_000_000))
         previous = node._async_planner.submit.call_args.args[0].previous_control
