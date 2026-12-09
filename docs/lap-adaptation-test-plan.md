@@ -10,14 +10,20 @@ This test plan covers validating online lap-by-lap waypoint and speed adaptation
 
 ## How the system behaves
 
+Lap recording, proposals and services now run in a separate ROS process. See
+[lap-adapter node](lap-adapter-node.md) for messages, activation acknowledgments,
+CSV output and the minimal ROS build/smoke checks. `car_launch.py` starts both
+nodes; controller waits for initial speed-profile activation before driving.
+
 - **Speed initialization (`lap_adapt_initial_alat`)**: When `lap_adapt_enabled: true`, `LapAdapter` ignores the target speeds in the waypoint CSV and computes a closed-loop curvature- and acceleration-limited speed profile from `lap_adapt_initial_alat` (`2.0 m/s^2` default), `max_speed`, `min_speed`, `max_accel`, and `min_accel`.
 - **Hard ceiling (`max_speed`)**: Both `mppi_node.py` and `acados_tracker.py` enforce `max_speed` as a hard limit. Set `max_speed` to the ultimate safety cap for the run (e.g., `3.5–5.0 m/s`) and let `alat` ramp speeds up toward it.
 - **Map EDT & obstacle freeze**: Static wall bounds `[d_right, d_left]` come from the uncapped `/map` Euclidean distance transform in `MapMatcher` (`mppi/scripts/map_obstacles.py`), leaving `CORRIDOR_R_MAX` (`0.5 m`) unchanged for `acados`. By default (`lap_adapt_adapt_around_unmapped: false`), waypoints near `UNMAPPED` LiDAR points are frozen for that lap.
 - **ROS services**:
   - `/mppi/lap_adapter/apply_update` (`std_srvs/Trigger`): apply the pending lap proposal (used when `lap_adapt_auto_update: false`).
-  - `/mppi/lap_adapter/rollback` (`std_srvs/Trigger`): revert immediately to the previous course snapshot.
+  - `/mppi/lap_adapter/rollback` (`std_srvs/Trigger`): queue the previous course snapshot for controller activation.
   - `/mppi/lap_adapter/reset` (`std_srvs/Trigger`): reset back to initial `lap_adapt_initial_alat` and base CSV geometry.
   - `/mppi/lap_adapter/set_auto_update` (`std_srvs/SetBool`): toggle automatic lap-end application on/off live.
+  - Course-changing services report queued requests; matching `active_course` acknowledgment confirms activation.
 
 ---
 
