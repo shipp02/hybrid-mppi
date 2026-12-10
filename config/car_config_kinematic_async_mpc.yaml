@@ -36,7 +36,7 @@ mppi_node:
     # ------------------------------------------------------------ localization & runtime
     # Keep the PF pose/scan convention of the baseline async preset.
     # Verify this topic and scan registration before enabling drive.
-    odom_topic: /pf/pose/odom
+    odom_topic: /fusion/pose/odom
     lidar_forward_offset: 0.0
     grid_width: 10.0
     grid_height: 10.0
