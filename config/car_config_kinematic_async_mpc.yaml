@@ -30,7 +30,7 @@ mppi_node:
     max_speed: 4.0
     min_speed: 0.0
     max_speed_lead: 1.0
-    # Cap corner speeds by curvature, then apply forward/backward accel limits.
+    # Optional tighter limit for feasible_speeds (below grip_margin * max_lat_accel).
     course_lat_accel_max: 1.6
 
     # ------------------------------------------------------------ localization & runtime
@@ -110,6 +110,10 @@ mppi_node:
 
     # ------------------------------------------------------------ vehicle model (kinematic)
     dynamics: kinematic
+    # MPPI understeer and yaw-rate grip cap; acados dynamics remain unchanged.
+    understeer: 0.012
+    max_lat_accel: 4.0         # hard lateral acceleration limit [m/s^2]
+    grip_margin: 0.85          # planning grip limit before optional course cap
     wb: 0.33
     # No lever-arm projection until the odometry origin and solver variant match.
     pose_forward_offset: 0.0
