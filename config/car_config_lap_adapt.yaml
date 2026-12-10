@@ -27,7 +27,7 @@ mppi_node:
     # ------------------------------------------------------------ route & speed
     track: levine_real_smooth.csv
     # Retain previous lap preset's ceiling; use a lower cap for initial validation.
-    max_speed: 3.0
+    max_speed: 4.0
     min_speed: 0.0
     max_speed_lead: 1.0
     # Lap adapter owns curvature-based speed budgets; no independent fixed cap.
@@ -45,13 +45,13 @@ mppi_node:
     grid_decay: 0.70
     grid_hit_inc: 0.60
     grid_occ_threshold: 0.50
-    grid_max_scan_age_s: 0.20
+    grid_max_scan_age_s: 0.30
     use_cpu: false
-    publish_selected_paths: true   # MPPI plan from background thread
+    publish_selected_paths: false  # MPPI plan from background thread
     publish_corridor: true         # clearance balls, /mppi/corridor, 2 Hz
-    publish_occupancy_grid: true   # local obstacle grid, /mppi/occupancy_grid
+    publish_occupancy_grid: false  # local obstacle grid, /mppi/occupancy_grid
     publish_top_paths: false       # 50 best samples + costs, /mppi/top_paths
-    profile_control_stages: true   # logs Async corridor + MPC stage timings
+    profile_control_stages: false  # logs Async corridor + MPC stage timings
     path_frame: map
 
     # Map classification markers (visualization only; no effect on collision costs)
@@ -118,7 +118,7 @@ mppi_node:
     steering_offset: 0.0
     # Opt in after validating command-to-wheel dead time (not command-to-PF lag).
     # 0.0 starts both planners at the measured pose; no fixed lookahead.
-    steering_delay_s: 0.0
+    steering_delay_s: 0.25
     # Must match prebuilt acados solver (rk4).
     integrator: rk4
 
@@ -132,8 +132,8 @@ mppi_node:
     corridor_mpc_rate_hz: 50.0
     # Reject plans older than 200 ms, measured from planner computation start.
     # This includes planner compute time, not just time since publication.
-    corridor_max_plan_age_s: 0.20
-    corridor_max_shift_steps: 4  # 4 * dt = 200 ms maximum horizon alignment
+    corridor_max_plan_age_s: 0.30
+    corridor_max_shift_steps: 6  # 4 * dt = 200 ms maximum horizon alignment
     corridor_continuous_align: true
     # Recompute balls before each MPC solve using the planner's grid snapshot.
     # NOT an independent fresh-scan grid update at MPC rate. Experimental:

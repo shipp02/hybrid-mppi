@@ -62,7 +62,7 @@ class LapAdapterNode(Node):
             LapTelemetry, TELEMETRY_TOPIC, self._telemetry, telemetry_qos())
 
     def _create_services(self):
-        self.services = [
+        self._lap_services = [
             self.create_service(Trigger, '/mppi/lap_adapter/apply_update', self._apply),
             self.create_service(Trigger, '/mppi/lap_adapter/rollback', self._rollback),
             self.create_service(Trigger, '/mppi/lap_adapter/reset', self._reset),
