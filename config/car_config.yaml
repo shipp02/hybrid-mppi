@@ -197,6 +197,10 @@ mppi_node:
     max_accel: 3.0
 
     # ------------------------------------------------------------ vehicle model (kinematic)
+    # MPPI understeer and yaw-rate grip cap; MPC solver dynamics stay unchanged.
+    understeer: 0.012          # effective wheelbase grows by understeer * v^2
+    max_lat_accel: 4.0         # hard lateral acceleration limit [m/s^2]
+    grip_margin: 0.85          # closed-route speed planning uses 3.4 m/s^2
     # Wheelbase [m].
     wb: 0.33
     # Scales the modeled yaw rate v*tan(steer)/wb. 1.0 = ideal geometry; 1.09245

@@ -57,25 +57,24 @@ def measured_state(msg, cfg):
     return np.array([position.x, position.y, yaw, *motion], dtype=np.float64)
 
 
-def dynamics(x, u, cfg):
-    """
-    Kinematic bicycle model f(x, u) of a single state (README Section II.a)
-    Use jnp instead of np or math so JAX can trace it.
-    :param x: state [p_x, p_y, yaw, v], shape (NX,)
-    :param u: input [a, delta], shape (NU,)
-    :param cfg: MPPIConfig, cfg.WB is the wheelbase
-    :return: dx/dt, shape (NX,)
-    """
-    # TODO: fill in the kinematic model
-    px, py, yaw, v = x
-    a, delta = u
+def turning_length(v, cfg):
+    """Effective wheelbase: understeer reduces turning response as speed rises."""
+    return cfg.WB + cfg.UNDERSTEER * v ** 2
 
-    return jnp.array([
-        v * jnp.cos(yaw),
-        v * jnp.sin(yaw),
-        v * jnp.tan(delta + cfg.STEERING_OFFSET) * cfg.STEERING_CURVATURE_GAIN / cfg.WB,
-        a
-    ])
+
+def dynamics(x, u, cfg):
+    """Bicycle with understeer and grip cap; state [x, y, yaw, v], input [a, delta].
+
+    Preserve steering calibration, but let rollouts run wide when the requested
+    lateral acceleration exceeds MAX_LAT_ACCEL. This is the MPPI model only.
+    """
+    _, _, yaw, v = x
+    a, delta = u
+    grip = cfg.MAX_LAT_ACCEL / jnp.maximum(jnp.abs(v), 0.1)
+    yaw_rate = (v * jnp.tan(delta + cfg.STEERING_OFFSET)
+                * cfg.STEERING_CURVATURE_GAIN / turning_length(v, cfg))
+    yaw_rate = jnp.clip(yaw_rate, -grip, grip)
+    return jnp.array([v * jnp.cos(yaw), v * jnp.sin(yaw), yaw_rate, a])
 
 
 def step_euler(x, u, cfg):
@@ -688,60 +687,70 @@ class Course(NamedTuple):
     spline: QuinticSpline
 
 
-def _segment_curvatures(points, closed):
-    """Menger curvature [1/m] at each waypoint."""
-    n = len(points)
-    kappa = np.zeros(n, dtype=np.float64)
-    indices = range(n) if closed else range(1, n - 1)
-    for i in indices:
-        p0, p1, p2 = points[(i - 1) % n], points[i], points[(i + 1) % n]
-        d01 = p1 - p0
-        d12 = p2 - p1
-        d02 = p2 - p0
-        denom = np.hypot(*d01) * np.hypot(*d12) * np.hypot(*d02)
-        if denom > 1e-9:
-            kappa[i] = 2.0 * abs(d01[0] * d12[1] - d01[1] * d12[0]) / denom
-    return kappa
+def route_curvature(xy, span=0.4):
+    """Smoothed curvature [1/m] of a closed line, sampled span metres either side."""
+    step = np.hypot(*(np.roll(xy, -1, 0) - xy).T)
+    k = min(max(int(round(span / max(np.median(step), 1e-6))), 1), len(xy) - 1)
+    a, b, c = np.roll(xy, k, 0), xy, np.roll(xy, -k, 0)
+    cross = (b - a)[:, 0] * (c - a)[:, 1] - (b - a)[:, 1] * (c - a)[:, 0]
+    sides = np.hypot(*(b - a).T) * np.hypot(*(c - b).T) * np.hypot(*(a - c).T)
+    kappa = 2.0 * np.abs(cross) / np.maximum(sides, 1e-9)
+    return np.convolve(np.r_[kappa[-k:], kappa, kappa[:k]],
+                       np.ones(2 * k + 1) / (2 * k + 1), 'valid')
 
 
-def cap_course_speeds(waypoints, lat_accel_max=2.5, max_accel=3.0, max_decel=3.0):
-    """Apply curvature speed cap and forward/backward accel limits to waypoints."""
-    waypoints = np.array(waypoints, dtype=np.float64, copy=True)
-    if len(waypoints) < 3 or lat_accel_max <= 0.0:
-        return waypoints.astype(np.float32)
-    pts = waypoints[:, :2]
-    ds_open = np.hypot(*np.diff(pts, axis=0).T)
-    med_ds = float(np.median(ds_open)) if ds_open.size else 0.05
-    closed = np.hypot(*(pts[-1] - pts[0])) < max(5.0 * med_ds, 0.5)
-    has_dup_end = closed and np.hypot(*(pts[-1] - pts[0])) < 1e-5
-    work = waypoints[:-1] if has_dup_end else waypoints
-    n = len(work)
-    pts_w = work[:, :2]
-    next_pts = np.roll(pts_w, -1, axis=0) if closed else pts_w[1:]
-    base_pts = pts_w if closed else pts_w[:-1]
-    ds = np.hypot(*(next_pts - base_pts).T)
-    kappa = _segment_curvatures(pts_w, closed)
-    v = np.minimum(work[:, 3], np.sqrt(lat_accel_max / np.maximum(kappa, 1e-6)))
-    n_seg = n if closed else n - 1
-    passes = 2 if closed else 1
-    for _ in range(passes):
-        for i in range(n_seg - 1, -1, -1):
-            nxt = (i + 1) % n
-            v[i] = min(v[i], float(np.sqrt(max(v[nxt], 0.0) ** 2 + 2.0 * max_decel * ds[i])))
-        for i in range(n_seg):
-            nxt = (i + 1) % n
-            v[nxt] = min(v[nxt], float(np.sqrt(max(v[i], 0.0) ** 2 + 2.0 * max_accel * ds[i])))
-    work[:, 3] = v
-    if has_dup_end:
-        waypoints[-1, 3] = v[0]
-    return waypoints.astype(np.float32)
+def feasible_speeds(xy, speeds, cfg):
+    """Host-side closed-route speeds feasible for grip, braking, acceleration and delay.
+
+    Turning uses part of the available tire force, leaving less for acceleration
+    and braking. A repeated closing waypoint is restored in the returned speeds.
+    """
+    xy, speeds = np.asarray(xy, dtype=float), np.asarray(speeds, dtype=float)
+    closing = len(xy) > 2 and np.allclose(xy[0], xy[-1])
+    pts, v = (xy[:-1], speeds[:-1].copy()) if closing else (xy, speeds.copy())
+    n = len(pts)
+    if n < 3:
+        raise ValueError('feasible_speeds requires at least three closed-route points')
+    step = np.maximum(np.hypot(*(np.roll(pts, -1, 0) - pts).T), 1e-6)
+    a_lat = cfg.GRIP_MARGIN * cfg.MAX_LAT_ACCEL
+    if cfg.COURSE_LAT_ACCEL_MAX > 0.0:
+        a_lat = min(a_lat, cfg.COURSE_LAT_ACCEL_MAX)
+    if np.isfinite(a_lat):
+        steering = min(np.tan(cfg.MAX_STEER + cfg.STEERING_OFFSET),
+                       -np.tan(cfg.MIN_STEER + cfg.STEERING_OFFSET))
+        tightest = (steering * cfg.STEERING_CURVATURE_GAIN - cfg.UNDERSTEER * a_lat) / cfg.WB
+        kappa = np.minimum(route_curvature(pts), tightest)
+        v = np.minimum(v, np.sqrt(a_lat / np.maximum(kappa, 1e-6)))
+        used = lambda i: min(v[i] ** 2 * kappa[i] / a_lat, 1.0)
+    else:
+        used = lambda i: 0.0
+    left_over = lambda i, limit: limit * np.sqrt(1.0 - used(i) ** 2)
+    for i in range(2 * n - 1, -1, -1):
+        j, nxt = i % n, (i + 1) % n
+        v[j] = min(v[j], np.sqrt(v[nxt] ** 2 + 2.0 * left_over(nxt, -cfg.MIN_ACCEL) * step[j]))
+    for i in range(2 * n):
+        j, nxt = i % n, (i + 1) % n
+        v[nxt] = min(v[nxt], np.sqrt(v[j] ** 2 + 2.0 * left_over(j, cfg.MAX_ACCEL) * step[j]))
+    if cfg.STEERING_DELAY_S > 0.0:
+        ahead = np.cumsum(np.r_[0.0, np.r_[step, step][:-1]])
+        doubled = np.r_[v, v]
+        v = np.array([doubled[i:i + n][ahead[i:i + n] - ahead[i] <= doubled[i] * cfg.STEERING_DELAY_S].min()
+                      for i in range(n)])
+    return np.append(v, v[0]) if closing else v
 
 
-def make_course(waypoints, *, lat_accel_max=None, max_accel=3.0, max_decel=3.0):
-    """Host-side: pair the raw waypoints with their closed quintic spline."""
-    waypoints = np.asarray(waypoints, dtype=np.float32)
-    if lat_accel_max is not None and lat_accel_max > 0.0:
-        waypoints = cap_course_speeds(waypoints, lat_accel_max, max_accel, max_decel)
+def make_course(waypoints, *, cfg=None, lat_accel_max=None, max_accel=3.0, max_decel=3.0):
+    """Pair a closed course with its spline; optionally prepare feasible speeds.
+
+    Legacy keyword limits remain supported for offline callers. Runtime passes
+    cfg so grip, understeer, calibration and steering delay share controller settings.
+    """
+    waypoints = np.array(waypoints, dtype=np.float32, copy=True)
+    if cfg is None and lat_accel_max is not None and lat_accel_max > 0.0:
+        cfg = MPPIConfig(COURSE_LAT_ACCEL_MAX=lat_accel_max,
+                         MAX_ACCEL=max_accel, MIN_ACCEL=-max_decel)
+    if cfg is not None:
+        waypoints[:, 3] = feasible_speeds(waypoints[:, :2], waypoints[:, 3], cfg)
     return Course(waypoints, fit_quintic_spline(waypoints))
 
 
@@ -1419,9 +1428,7 @@ class MPPI(Node):
         # Fixed course geometry on host: changing raceline size never recompiles JAX.
         self.course = make_course(
             np.column_stack((self.waypoints[:, :2], yaw, self.waypoints[:, 3])),
-            lat_accel_max=self.config.COURSE_LAT_ACCEL_MAX or None,
-            max_accel=self.config.MAX_ACCEL,
-            max_decel=-self.config.MIN_ACCEL,
+            cfg=self.config,
         )
 
         self.declare_parameter('publish_top_paths', False)

@@ -69,13 +69,16 @@ class MPPIConfig:
     CORRIDOR_CONTINUOUS_ALIGN: bool = False
     CORRIDOR_REEVAL_RADII: bool = False
     CORRIDOR_FALLBACK_TICKS: int = 0
-    COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: cap course corner speeds by a_lat <= this [m/s^2]
+    COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: optional tighter limit on GRIP_MARGIN * MAX_LAT_ACCEL
     # predict the measured state this far ahead [s] with the applied command, so plans
     # start where the car is when the new command lands (compute delay)
     DELAY_COMPENSATION: float = 0.0
     # ---------------------------------------------------
 
     WB: float = 0.33  # Wheelbase [m]
+    UNDERSTEER: float = 0.0  # effective turning length = WB + UNDERSTEER * v^2
+    MAX_LAT_ACCEL: float = math.inf  # yaw-rate grip cap [m/s^2]; inf disables it
+    GRIP_MARGIN: float = 0.8  # fraction of lateral grip used for course speed planning
     POSE_FORWARD_OFFSET: float = 0.0  # >0: measured pose is this far ahead of rear axle [m]
     STEERING_CURVATURE_GAIN: float = 1.0  # Applied to tan(steering + offset) / WB in MPPI/MPC
     STEERING_DELAY_S: float = 0.0  # Steering dead time for direct kinematic MPPI
@@ -135,6 +138,18 @@ class MPPIConfig:
             raise ValueError('corridor_fallback_ticks must be a nonnegative integer')
         if not math.isfinite(self.COURSE_LAT_ACCEL_MAX) or self.COURSE_LAT_ACCEL_MAX < 0:
             raise ValueError('course_lat_accel_max must be finite and nonnegative')
+        if not math.isfinite(self.UNDERSTEER) or self.UNDERSTEER < 0:
+            raise ValueError('understeer must be finite and nonnegative')
+        if not self.MAX_LAT_ACCEL > 0 or not 0 < self.GRIP_MARGIN <= 1:
+            raise ValueError('need max_lat_accel > 0 and 0 < grip_margin <= 1')
+        if self.UNDERSTEER and not math.isfinite(self.MAX_LAT_ACCEL):
+            raise ValueError('understeer requires a finite max_lat_accel')
+        if self.UNDERSTEER and (
+                min(math.tan(self.MAX_STEER + self.STEERING_OFFSET),
+                    -math.tan(self.MIN_STEER + self.STEERING_OFFSET))
+                * self.STEERING_CURVATURE_GAIN
+                <= self.UNDERSTEER * self.GRIP_MARGIN * self.MAX_LAT_ACCEL):
+            raise ValueError('understeer x grip leaves no steering at the planning grip limit')
         if self.DYNAMICS not in ('kinematic', 'dynamic'):
             raise ValueError('dynamics must be kinematic or dynamic')
         if self.H < 1 or self.T < 1:
