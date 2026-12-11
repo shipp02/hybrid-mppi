@@ -123,6 +123,8 @@ mppi_node:
     # Opt in after validating command-to-wheel dead time (not command-to-PF lag).
     # 0.0 starts both planners at the measured pose; no fixed lookahead.
     steering_delay_s: 0.15
+    # On stop, retain sent steering until fresh odometry confirms near standstill.
+    stop_steer_release_speed: 0.1  # m/s, absolute measured speed
     # Must match prebuilt acados solver (rk4).
     integrator: rk4
 

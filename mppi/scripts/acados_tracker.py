@@ -382,6 +382,7 @@ class AcadosTracker:
     """RTI iterations, relinearized at fresh MPPI nominal on each control tick."""
 
     profiler = StageProfiler()  # disabled unless the host attaches its profiler
+    slew_warnings = ()  # host logs accepted soft-constraint violations
 
     def __init__(self, cfg, *, max_steer_rate=np.pi, export_directory=None,
                  generate=True, slack_stage0_slew=False, corridor_formulation='ball',
@@ -637,15 +638,41 @@ class AcadosTracker:
         if (not np.isfinite(controls).all() or np.any(controls < lower - 1e-5)
                 or np.any(controls > upper + 1e-5)):
             raise RuntimeError('acados returned invalid or out-of-bounds controls')
-        stage0_dt = self.cfg.DT if stage0_dt is None else stage0_dt
-        effective_stage0_dt = (
-            self.cfg.DT if getattr(self, '_slack_stage0_slew', False) else stage0_dt
-        )
-        if abs(controls[0, 1] - previous_control[1]) > self.max_steer_rate * effective_stage0_dt + 1e-5:
-            raise RuntimeError('acados stage-0 steering slew limit violated')
-        if np.any(np.abs(np.diff(controls[:, 1])) > self.max_steer_rate * self.cfg.DT + 1e-5):
-            raise RuntimeError('acados steering slew limit violated')
+        self._validate_steering_slew(controls, previous_control, stage0_dt)
         return np.clip(controls, lower, upper)
+
+    def _validate_steering_slew(self, controls, previous_control, stage0_dt):
+        """Honor the loaded OCP's soft stage-0 contract; later slew stays hard."""
+        self.slew_warnings = ()
+        dt = self.cfg.DT if stage0_dt is None else stage0_dt
+        soft = getattr(self, '_slack_stage0_slew', False)
+        if abs(controls[0, 1] - previous_control[1]) > self.max_steer_rate * dt + 1e-5:
+            detail = self._steering_slew_detail(0, previous_control[1], controls[0, 1], dt, soft)
+            if not soft:
+                raise RuntimeError(f'acados stage-0 steering slew limit violated: {detail}')
+            self.slew_warnings = (f'acados soft stage-0 steering slew exceeded: {detail}',)
+        violations = np.flatnonzero(
+            np.abs(np.diff(controls[:, 1])) > self.max_steer_rate * self.cfg.DT + 1e-5)
+        if len(violations):
+            stage = int(violations[0]) + 1
+            detail = self._steering_slew_detail(
+                stage, controls[stage-1, 1], controls[stage, 1], self.cfg.DT, False)
+            raise RuntimeError(f'acados steering slew limit violated: {detail}')
+
+    def _steering_slew_detail(self, stage, previous, steering, dt, soft):
+        """Capture offending control and optional native slack without affecting safety checks."""
+        slack = {}
+        for field in ('sl', 'su'):
+            try:
+                values = np.asarray(self.solver.get(stage, field), dtype=float).ravel()
+                slack[field] = values.tolist() if np.isfinite(values).all() else 'non-finite'
+            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, NotImplementedError):
+                slack[field] = 'unavailable'
+        return (f'stage={stage}, previous_steer={previous:.6f} rad, '
+                f'steer={steering:.6f} rad, delta={steering-previous:.6f} rad, '
+                f'allowed_delta={self.max_steer_rate*dt:.6f} rad, dt={dt:.6f} s, '
+                f'max_steer_rate={self.max_steer_rate:.6f} rad/s, soft={soft}, '
+                f'sl={slack["sl"]}, su={slack["su"]}')
 
     def solve(self, x0, states, controls, previous_control, reference=None, corridor=None,
               dt_cmd=None, wheel_steer=None):
@@ -654,6 +681,7 @@ class AcadosTracker:
         With a corridor, CORRIDOR_SQP_ITERS iterations: the first linearizes the
         ball at its center (zero gradient), the next ones enforce it.
         """
+        self.slew_warnings = ()
         stage0_dt = self._resolve_stage0_dt(dt_cmd)
         if corridor is not None:
             corridor, _ = clamp_corridor_tail(corridor)

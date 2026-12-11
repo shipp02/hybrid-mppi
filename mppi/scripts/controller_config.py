@@ -82,6 +82,7 @@ class MPPIConfig:
     POSE_FORWARD_OFFSET: float = 0.0  # >0: measured pose is this far ahead of rear axle [m]
     STEERING_CURVATURE_GAIN: float = 1.0  # Applied to tan(steering + offset) / WB in MPPI/MPC
     STEERING_DELAY_S: float = 0.0  # Steering dead time for direct kinematic MPPI
+    STOP_STEER_RELEASE_SPEED: float = 0.1  # center stop steering only below this measured |v| [m/s]
     STEERING_OFFSET: float = 0.0  # kinematic: wheels point this much left of the command [rad]
     MIN_STEER: float = -0.35  # minimum steering angle [rad]
     MAX_STEER: float = 0.35  # maximum steering angle [rad]
@@ -184,6 +185,8 @@ class MPPIConfig:
             raise ValueError('steering_offset requires kinematic MPPI')
         if self.STEERING_CURVATURE_GAIN != 1.0 and self.DYNAMICS != 'kinematic':
             raise ValueError('steering_curvature_gain requires kinematic MPPI')
+        if not math.isfinite(self.STOP_STEER_RELEASE_SPEED) or self.STOP_STEER_RELEASE_SPEED < 0:
+            raise ValueError('stop_steer_release_speed must be finite and nonnegative')
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
         if self.STEERING_DELAY_S:

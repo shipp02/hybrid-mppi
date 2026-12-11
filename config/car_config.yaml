@@ -220,6 +220,8 @@ mppi_node:
     #   tune: match the measured servo latency.
     #   effect: too low = late turn-in and weaving; too high = early turn-in.
     steering_delay_s: 0.15
+    # On stop, retain sent steering until fresh odometry confirms near standstill.
+    stop_steer_release_speed: 0.1  # m/s, absolute measured speed
     # Rollout integrator: rk4 (accurate) or euler (cheaper).
     integrator: rk4
 

@@ -1770,6 +1770,7 @@ class MPPI(Node):
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
                     planning.x0, states, controls, self._last_tracker_action, target, corridor)
+            self._log_tracker_slew()
         except (RuntimeError, ValueError) as exc:
             self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
             with self.profiler.measure('host.stop_publish'):
@@ -1881,6 +1882,7 @@ class MPPI(Node):
                 tracked = self.tracker.solve(
                     planning_x0, states, controls, self._last_tracker_action,
                     reference=states, corridor=corridor, dt_cmd=dt_cmd)
+            self._log_tracker_slew()
             self._last_tracked_plan = tracked.copy()
             self._last_tracked_mono = solve_mono
             self._consecutive_mpc_fallbacks = 0
@@ -2098,14 +2100,36 @@ class MPPI(Node):
         self._control_periods.clear()
         self._stats_window_start = end
 
+    def _log_tracker_slew(self):
+        """Publish optional solver diagnostics in the host layer, including accepted slack."""
+        for message in self.tracker.slew_warnings:
+            self.get_logger().warning(message, throttle_duration_sec=1.0)
+
+    def _stop_steering(self):
+        """Keep sent steering through braking; center only on fresh standstill evidence."""
+        command = getattr(self, '_last_drive_command', None)
+        steering = 0.0 if command is None else float(command[0])
+        if not np.isfinite(steering):
+            steering = 0.0
+        odom = getattr(self, '_latest_odom', None)
+        odom_mono = getattr(self, '_latest_odom_mono', None)
+        if odom is not None and odom_mono is not None:
+            age = time.monotonic() - odom_mono
+            speed = float(odom[3])
+            if (0.0 <= age <= max(2.0 * self.config.DT, 0.2)
+                    and np.isfinite(speed) and abs(speed) <= self.config.STOP_STEER_RELEASE_SPEED):
+                steering = 0.0
+        return float(np.clip(steering, self.config.MIN_STEER, self.config.MAX_STEER))
+
     def _publish_stop(self, stamp):
-        self._last_tracker_action = np.zeros(2)
-        self._last_tracker_action_mono = None
+        """Request braking without blindly straightening a vehicle still in motion."""
         msg = AckermannDriveStamped()
         msg.header.stamp = stamp.to_msg()
         msg.drive.speed = 0.0
-        msg.drive.steering_angle = 0.0
+        msg.drive.steering_angle = self._stop_steering()
         self._send_drive_command(msg)
+        self._last_tracker_action = np.array([0.0, msg.drive.steering_angle])
+        self._last_tracker_action_mono = time.monotonic()
 
     def stop_vehicle(self, repeats=5):
         """Leave the car stopped: the driver keeps applying the last /drive."""
