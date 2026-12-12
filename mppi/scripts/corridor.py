@@ -58,17 +58,3 @@ def plan_corridor(nominal, scan_pose, grid, cfg):
         jnp.where(unobserved_tail, cfg.CORRIDOR_R_MAX, 0.0),
     )
     return centers, radii
-
-
-@jax.jit
-def line_reference_along_plan(nominal, spline):
-    """MPC target timed by the MPPI plan: [x, y, yaw] of the race-line point
-    nearest each plan state, and the plan's own speed.
-
-    A time-indexed spline reference runs ahead of (or behind) the plan, so its
-    targets would sit outside the balls of the same stage and fight them.
-    """
-    import quintic_spline as qs
-    s = jax.vmap(lambda p: qs.project_onto_spline(spline, p))(nominal[:, :2])
-    position, yaw = qs.evaluate_pose(spline, s)
-    return jnp.column_stack((position, yaw, nominal[:, 3]))

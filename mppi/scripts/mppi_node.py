@@ -22,10 +22,6 @@ from rclpy.executors import ExternalShutdownException
 from std_msgs.msg import Float32
 from rclpy.signals import SignalHandlerOptions
 from utils import calc_interpolated_ref_trajectory, calc_interpolated_ref_trajectory_gpu, shift_sequence
-from quintic_spline import (
-    QuinticSpline, fit_quintic_spline, sample_quintic_reference,
-    sample_quintic_reference_host,
-)
 import occupancy_grid as og
 from scan_cache import ScanCache
 from corridor import plan_corridor
@@ -683,8 +679,7 @@ class ControlResult(NamedTuple):
 
 
 class Course(NamedTuple):
-    waypoints: jax.Array  # (N, 4) [x, y, yaw, v] for linear interpolation
-    spline: QuinticSpline
+    waypoints: jax.Array  # (N, 4) [x, y, yaw, v] closed loop, linear interpolation
 
 
 def route_curvature(xy, span=0.4):
@@ -740,7 +735,7 @@ def feasible_speeds(xy, speeds, cfg):
 
 
 def make_course(waypoints, *, cfg=None, lat_accel_max=None, max_accel=3.0, max_decel=3.0):
-    """Pair a closed course with its spline; optionally prepare feasible speeds.
+    """Closed course waypoints, optionally with feasible speeds.
 
     Legacy keyword limits remain supported for offline callers. Runtime passes
     cfg so grip, understeer, calibration and steering delay share controller settings.
@@ -751,7 +746,7 @@ def make_course(waypoints, *, cfg=None, lat_accel_max=None, max_accel=3.0, max_d
                          MAX_ACCEL=max_accel, MIN_ACCEL=-max_decel)
     if cfg is not None:
         waypoints[:, 3] = feasible_speeds(waypoints[:, :2], waypoints[:, 3], cfg)
-    return Course(waypoints, fit_quintic_spline(waypoints))
+    return Course(waypoints)
 
 
 def prepare_warm_start(state, observation, cfg):
@@ -772,10 +767,6 @@ def build_reference(x0, course, cfg):
     """Build a speed-ramped world-frame reference on host with fixed shape (H+1, 4)."""
     x0_arr = np.asarray(x0, dtype=np.float64)
     v0 = float(np.hypot(x0_arr[3], x0_arr[4]) if cfg.DYNAMICS == 'dynamic' else x0_arr[3])
-    if isinstance(course, Course) and cfg.REFERENCE == 'quintic':
-        return sample_quintic_reference_host(
-            float(x0_arr[0]), float(x0_arr[1]), course.spline,
-            cfg.DT, cfg.H, v0=v0, max_accel=cfg.MAX_ACCEL)
     waypoints = np.asarray(course.waypoints if isinstance(course, Course) else course,
                            dtype=np.float64)
     cx, cy, cyaw, cv = waypoints.T

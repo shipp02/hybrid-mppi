@@ -217,7 +217,7 @@ def prepare_reference(x0, states, controls, previous_control, cfg, reference=Non
                       *, use_lever=False, servo_rate=0.0, wheel_steer=None):
     """Validate MPPI payload; return iterate and tracking targets with aligned yaw.
 
-    The MPPI nominal seeds the RTI iterate. Targets are the sampled spline
+    The MPPI nominal seeds the RTI iterate. Targets are the sampled reference
     reference when given, otherwise the nominal itself.
     """
     x0 = np.asarray(x0, dtype=float)

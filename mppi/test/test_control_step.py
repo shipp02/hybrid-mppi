@@ -23,7 +23,7 @@ def load_controller():
     tree = ast.parse(path.read_text(), filename=str(path))
     allowed = {'collections', 'dataclasses', 'functools', 'typing', 'time', 'threading',
                'jax', 'jax.numpy', 'numpy', 'utils', 'occupancy_grid', 'controller_config',
-               'dynamic_bicycle', 'selected_path_publisher', 'os', 'quintic_spline',
+               'dynamic_bicycle', 'selected_path_publisher', 'os',
                'corridor', 'stage_profiler'}
     tree.body = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))
@@ -43,7 +43,7 @@ controller = load_controller()
 class ControlStepTest(unittest.TestCase):
     def setUp(self):
         # legacy parity reconstructs the linear reference on an open line
-        self.cfg = controller.MPPIConfig(H=5, T=8, REFERENCE='linear')
+        self.cfg = controller.MPPIConfig(H=5, T=8)
         self.grid = controller.og.OccupancyGrid.create(
             width=2.0, height=2.0, resolution=0.2,
             num_beams=21, distance_cap=0.2, inflation_radius=0.1)
@@ -121,15 +121,14 @@ class ControlStepTest(unittest.TestCase):
             self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
 
     def test_raceline_size_change_does_not_recompile_control_step(self):
-        cfg = controller.replace(self.cfg, REFERENCE='quintic')
+        cfg = self.cfg
         controller.control_step.clear_cache()
         courses = []
         for count in (21, 51, 137):
-            x = np.linspace(0, 10, count, dtype=np.float32)
-            # Closed loop with distinct consecutive points for quintic spline fitting.
             theta = np.linspace(0, 2 * np.pi, count, endpoint=False, dtype=np.float32)
             courses.append(controller.make_course(np.column_stack((
-                5 * np.cos(theta), 5 * np.sin(theta), theta + np.pi / 2, np.full_like(x, 2.0)))))
+                5 * np.cos(theta), 5 * np.sin(theta), theta + np.pi / 2,
+                np.full(count, 2.0, dtype=np.float32)))))
         for index, course in enumerate(courses):
             ref = controller.build_reference(self.observation.x0, course, cfg)
             jax.block_until_ready(controller.control_step(
@@ -176,7 +175,7 @@ class DynamicFeasibilityAndEnvelopeCostTest(unittest.TestCase):
     def setUp(self):
         self.cfg = controller.MPPIConfig(
             DYNAMICS='dynamic', H=5, T=6, MAX_SPEED=3.0, MAX_SIDESLIP=0.05,
-            ENVELOPE_WEIGHT=100.0, REFERENCE='linear',
+            ENVELOPE_WEIGHT=100.0,
         )
         self.grid = controller.og.OccupancyGrid.create(
             width=2.0, height=2.0, resolution=0.2,

@@ -8,7 +8,6 @@ import numpy as np
 
 from test_control_step import controller as c
 import corridor as cr
-import quintic_spline as qs
 from acados_tracker import AcadosTracker, INACTIVE_RADIUS, align_corridor_horizon, clamp_corridor_tail
 
 BEAMS, ANGLE = 819, 2.356
@@ -118,18 +117,6 @@ class CorridorTest(unittest.TestCase):
         second = cr.plan_corridor(straight_plan(), self.x0, self.grid, self.cfg)
         for a, b in zip(first, second):
             np.testing.assert_array_equal(a, b)
-
-    def test_line_reference_follows_plan_progress(self):
-        theta = np.linspace(0, 2 * np.pi, 80, endpoint=False)
-        spline = qs.fit_quintic_spline(np.column_stack(
-            (5 * np.cos(theta), 5 * np.sin(theta), theta, np.full(80, 6.))))
-        angles = np.linspace(0, 0.6, 9)
-        plan = jnp.asarray(np.column_stack((5.3 * np.cos(angles), 5.3 * np.sin(angles),
-                                            angles + np.pi / 2, np.linspace(1, 2, 9))), jnp.float32)
-        line = np.asarray(cr.line_reference_along_plan(plan, spline))
-        np.testing.assert_allclose(np.hypot(line[:, 0], line[:, 1]), 5.0, atol=1e-2)  # on the line
-        np.testing.assert_allclose(np.arctan2(line[:, 1], line[:, 0]), angles, atol=2e-2)
-        np.testing.assert_allclose(line[:, 3], np.linspace(1, 2, 9), atol=1e-6)  # plan's speed
 
 
 class TrackerCorridorTest(unittest.TestCase):

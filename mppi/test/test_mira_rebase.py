@@ -26,7 +26,7 @@ class MiraRebaseTest(unittest.TestCase):
         np.testing.assert_allclose(local[0, :3], [1., 0., 0.], atol=1e-6)
 
     def test_tracking_scan_stays_at_measured_pose(self):
-        cfg = c.MPPIConfig(H=3, T=4, REFERENCE='linear')
+        cfg = c.MPPIConfig(H=3, T=4)
         grid = c.og.OccupancyGrid.create(
             width=1., height=2., resolution=.2, num_beams=21,
             inflation_radius=.1, distance_cap=.2)

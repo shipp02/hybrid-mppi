@@ -20,7 +20,6 @@ class MPPIConfig:
     LAT_ACCEL_COST_REF_SPEED: float = 0.0  # >0: scale steering R/Rd costs by (v/v_ref)^2 [m/s]
     LAT_ACCEL_MAX: float = 2.5  # soft lateral-accel grip hinge threshold [m/s^2]
     LAT_ACCEL_HINGE_WEIGHT: float = 0.0  # >0: penalty weight on max(0, |a_lat| - LAT_ACCEL_MAX)^2
-    REFERENCE: str = "quintic"  # "quintic" spline or "linear" waypoint interpolation
     # speed setpoint = v + a * lead; a P speed loop needs lead ~ 1/gain to realize a
     SPEED_LEAD_TIME: float = 0.05  # when accelerating
     BRAKE_LEAD_TIME: float = 0.05  # when braking (speed loops often brake harder)
@@ -194,8 +193,6 @@ class MPPIConfig:
                 raise ValueError('steering_delay_s requires kinematic MPPI')
             if self.STEERING_DELAY_S >= self.H * self.DT or self.steering_delay_steps >= self.H:
                 raise ValueError('steering delay must be shorter than the rollout horizon')
-        if self.REFERENCE not in ('quintic', 'linear'):
-            raise ValueError('reference must be quintic or linear')
         if not isinstance(self.DYNAMIC_FEASIBILITY_CHECK, bool):
             raise ValueError('dynamic_feasibility_check must be a boolean')
         object.__setattr__(self, 'NX', 8 if self.DYNAMICS == 'dynamic' else 4)
