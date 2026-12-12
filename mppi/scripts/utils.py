@@ -42,80 +42,80 @@ def shift_sequence(seq, elapsed, fill, dt):
     )(seq, fill)
 
 
+def closed_arc_knots(cx, cy, xp):
+    """Segment lengths (N,) and cumulative arc knots (N+1,) of the closed waypoint loop."""
+    seg = xp.hypot(xp.roll(cx, -1) - cx, xp.roll(cy, -1) - cy)
+    return seg, xp.concatenate((xp.zeros(1, seg.dtype), xp.cumsum(seg)))
+
+
+def nearest_arc_length(point, cx, cy, seg, knots, xp):
+    """Arc length of the point on the closed loop closest to point (x, y)."""
+    starts = xp.column_stack((cx, cy))
+    chords = xp.column_stack((xp.roll(cx, -1) - cx, xp.roll(cy, -1) - cy))
+    t = xp.clip(xp.sum((point - starts) * chords, axis=1) / seg ** 2, 0.0, 1.0)
+    distances = xp.linalg.norm(point - (starts + t[:, None] * chords), axis=1)
+    nearest = xp.argmin(distances)
+    return knots[nearest] + t[nearest] * seg[nearest]
+
+
+def _arc_segment(s, seg, knots, xp):
+    """Segment index and fraction along it for arc length s, wrapped onto the loop."""
+    wrapped = xp.mod(s, knots[-1])
+    index = xp.minimum(xp.searchsorted(knots, wrapped, side='right') - 1, seg.shape[0] - 1)
+    return index, (wrapped - knots[index]) / seg[index]
+
+
+def _arc_speed(s, cv, seg, knots, xp):
+    """Waypoint speed interpolated at arc length s."""
+    index, fraction = _arc_segment(s, seg, knots, xp)
+    following = (index + 1) % seg.shape[0]
+    return (1.0 - fraction) * cv[index] + fraction * cv[following]
+
+
+def _arc_pose(s, cx, cy, cyaw, seg, knots, xp):
+    """Position and heading interpolated at arc lengths s (x, y, yaw)."""
+    index, fraction = _arc_segment(s, seg, knots, xp)
+    following = (index + 1) % seg.shape[0]
+    yaw_diff = xp.arctan2(xp.sin(cyaw[following] - cyaw[index]),
+                          xp.cos(cyaw[following] - cyaw[index]))
+    return ((1.0 - fraction) * cx[index] + fraction * cx[following],
+            (1.0 - fraction) * cy[index] + fraction * cy[following],
+            cyaw[index] + fraction * yaw_diff)
+
+
 @partial(jax.jit, static_argnames=('dt', 'H'))
 def calc_interpolated_ref_trajectory_gpu(x, y, cx, cy, cyaw, cv, dt, H,
                                         v0=None, max_accel=None):
-    """JAX counterpart of calc_interpolated_ref_trajectory; same segment/ramp rules."""
-    ncourse = cx.shape[0]
-    trajectory = jnp.stack((cx, cy), axis=1)
-    point = jnp.array([x, y])
-    diffs = trajectory[1:] - trajectory[:-1]
-    l2s = jnp.sum(diffs ** 2, axis=1)
-    t = jnp.clip(jnp.sum((point - trajectory[:-1]) * diffs, axis=1) / l2s, 0.0, 1.0)
-    projections = trajectory[:-1] + t[:, None] * diffs
-    ind_current = jnp.argmin(jnp.linalg.norm(point - projections, axis=1))
-    t_current = t[ind_current]
-    dl = jnp.sqrt((cx[1] - cx[0]) ** 2 + (cy[1] - cy[0]) ** 2)
-    speed = (1.0 - t_current) * cv[ind_current] + t_current * cv[(ind_current + 1) % ncourse]
-    if v0 is not None and max_accel is not None:
-        speed = jnp.minimum(speed, v0)
-    initial_speed = speed
+    """JAX counterpart of calc_interpolated_ref_trajectory; same arc-length and ramp rules."""
+    seg, knots = closed_arc_knots(cx, cy, jnp)
+    arc0 = nearest_arc_length(jnp.array([x, y]), cx, cy, seg, knots, jnp)
+    speed0 = _arc_speed(arc0, cv, seg, knots, jnp)
+    ramped = v0 is not None and max_accel is not None
+    if ramped:
+        speed0 = jnp.minimum(speed0, v0)
 
     def advance(carry, i):
-        progress, speed = carry
-        progress = progress + speed * dt / dl
-        fraction = progress % 1.0
-        segment = (progress.astype(jnp.int32) + ind_current) % ncourse
-        speed = (1.0 - fraction) * cv[segment] + fraction * cv[(segment + 1) % ncourse]
-        if v0 is not None and max_accel is not None:
+        arc, speed = carry
+        arc = arc + speed * dt
+        speed = _arc_speed(arc, cv, seg, knots, jnp)
+        if ramped:
             speed = jnp.minimum(speed, v0 + max_accel * i * dt)
-        return (progress, speed), (progress, speed)
+        return (arc, speed), (arc, speed)
 
-    _, (progress, speeds) = jax.lax.scan(advance, (t_current, speed), jnp.arange(1, H + 1))
-    progress = jnp.concatenate((t_current[None], progress))
-    speeds = jnp.concatenate((initial_speed[None], speeds))
-    ind = (jnp.floor(progress).astype(jnp.int32) + ind_current) % ncourse
-    ind_next = (ind + 1) % ncourse
-    fraction = progress % 1.0
-    yaw_diff = jnp.arctan2(jnp.sin(cyaw[ind_next] - cyaw[ind]), jnp.cos(cyaw[ind_next] - cyaw[ind]))
-    return jnp.stack((
-        (1.0 - fraction) * cx[ind] + fraction * cx[ind_next],
-        (1.0 - fraction) * cy[ind] + fraction * cy[ind_next],
-        cyaw[ind] + fraction * yaw_diff,
-        speeds,
-    ), axis=1)
-
-
-def nearest_point(point, trajectory):
-    """
-    Return the nearest point along the given piecewise linear trajectory.
-    Args:
-        point (numpy.ndarray, (2, )): (x, y) of current pose
-        trajectory (numpy.ndarray, (N, 2)): array of (x, y) trajectory waypoints
-            NOTE: points in trajectory must be unique. If they are not unique, a divide by 0 error will destroy the world
-    Returns:
-        nearest_point (numpy.ndarray, (2, )): nearest point on the trajectory to the point
-        nearest_dist (float): distance to the nearest point
-        t (float): nearest point's location as a segment between 0 and 1 on the vector formed by the closest two points on the trajectory. (p_i---*-------p_i+1)
-        i (int): index of nearest point in the array of trajectory waypoints
-    """
-    diffs = trajectory[1:, :] - trajectory[:-1, :]
-    l2s = diffs[:, 0] ** 2 + diffs[:, 1] ** 2
-    dots = np.sum((point - trajectory[:-1, :]) * diffs, axis=1)
-    t = np.clip(dots / l2s, 0.0, 1.0)
-    projections = trajectory[:-1, :] + t[:, None] * diffs
-    dists = np.linalg.norm(point - projections, axis=1)
-    i = int(np.argmin(dists))
-    return projections[i], dists[i], t[i], i
+    _, (arcs, speeds) = jax.lax.scan(advance, (arc0, speed0), jnp.arange(1, H + 1))
+    arcs = jnp.concatenate((arc0[None], arcs))
+    speeds = jnp.concatenate((speed0[None], speeds))
+    x_ref, y_ref, yaw_ref = _arc_pose(arcs, cx, cy, cyaw, seg, knots, jnp)
+    return jnp.column_stack((x_ref, y_ref, yaw_ref, speeds))
 
 
 def calc_interpolated_ref_trajectory(x, y, cx, cy, cyaw, cv, dt, H, v0=None, max_accel=None):
     """
-    Calculate the reference trajectory for the next H steps.
+    Calculate the reference trajectory for the next H steps on a closed waypoint loop.
 
-    Finds the nearest point on the waypoints, then moves forward along them at
-    the waypoints' speed for H steps of dt. All states are linearly
-    interpolated between waypoints.
+    Finds the closest point of the loop, then moves forward along it by arc length
+    at the waypoints' speed for H steps of dt. Waypoint spacing may be uneven: each
+    step covers v*dt of arc length, whatever the distance between waypoints.
 
     Args:
         x (float): Current x position
@@ -135,40 +135,20 @@ def calc_interpolated_ref_trajectory(x, y, cx, cy, cyaw, cv, dt, H, v0=None, max
         ref_traj (numpy.ndarray, (H+1, 4)): reference states [x, y, yaw, v],
             ref_traj[0] is the point nearest to the car
     """
-    ncourse = len(cx)
-
-    # Distance between waypoints (assumes uniform spacing)
-    dl = np.sqrt((cx[1] - cx[0]) ** 2 + (cy[1] - cy[0]) ** 2)
-
-    # Nearest point and its position t in [0, 1] on segment ind_current
-    _, _, t_current, ind_current = nearest_point(np.array([x, y]), np.column_stack((cx, cy)))
-
-    # Progress along the waypoints, in units of segments from ind_current
-    t_list = np.zeros(H + 1)
-    t_list[0] = t_current
+    seg, knots = closed_arc_knots(cx, cy, np)
+    arc = nearest_arc_length(np.array([x, y]), cx, cy, seg, knots, np)
+    ramped = v0 is not None and max_accel is not None
+    arcs = np.zeros(H + 1)
     speeds = np.zeros(H + 1)
-    speed = (1.0 - t_current) * cv[ind_current] + t_current * cv[(ind_current + 1) % ncourse]
-    if v0 is not None and max_accel is not None:
+    speed = _arc_speed(arc, cv, seg, knots, np)
+    if ramped:
         speed = min(speed, v0)
-    speeds[0] = speed
+    arcs[0], speeds[0] = arc, speed
     for i in range(1, H + 1):
-        t_list[i] = t_list[i - 1] + speed * dt / dl
-        t_frac = t_list[i] % 1.0
-        seg = (int(t_list[i]) + ind_current) % ncourse
-        speed = (1.0 - t_frac) * cv[seg] + t_frac * cv[(seg + 1) % ncourse]
-        if v0 is not None and max_accel is not None:
+        arcs[i] = arcs[i - 1] + speeds[i - 1] * dt
+        speed = _arc_speed(arcs[i], cv, seg, knots, np)
+        if ramped:
             speed = min(speed, v0 + max_accel * i * dt)
         speeds[i] = speed
-
-    # Interpolate all states between waypoints ind and ind + 1
-    ind = (np.floor(t_list).astype(int) + ind_current) % ncourse
-    ind_next = (ind + 1) % ncourse
-    t_frac = t_list % 1.0
-    yaw_diff = np.arctan2(np.sin(cyaw[ind_next] - cyaw[ind]), np.cos(cyaw[ind_next] - cyaw[ind]))
-
-    return np.column_stack((
-        (1.0 - t_frac) * cx[ind] + t_frac * cx[ind_next],
-        (1.0 - t_frac) * cy[ind] + t_frac * cy[ind_next],
-        cyaw[ind] + t_frac * yaw_diff,
-        speeds,
-    ))
+    x_ref, y_ref, yaw_ref = _arc_pose(arcs, cx, cy, cyaw, seg, knots, np)
+    return np.column_stack((x_ref, y_ref, yaw_ref, speeds))

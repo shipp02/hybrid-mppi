@@ -746,7 +746,17 @@ def make_course(waypoints, *, cfg=None, lat_accel_max=None, max_accel=3.0, max_d
                          MAX_ACCEL=max_accel, MIN_ACCEL=-max_decel)
     if cfg is not None:
         waypoints[:, 3] = feasible_speeds(waypoints[:, :2], waypoints[:, 3], cfg)
-    return Course(waypoints)
+    return Course(closed_loop_waypoints(waypoints))
+
+
+def closed_loop_waypoints(waypoints):
+    """Drop a repeated closing waypoint so the loop closes exactly once."""
+    closing = len(waypoints) > 2 and np.allclose(waypoints[0, :2], waypoints[-1, :2])
+    waypoints = waypoints[:-1] if closing else waypoints
+    steps = np.hypot(*(np.roll(waypoints[:, :2], -1, axis=0) - waypoints[:, :2]).T)
+    if np.any(steps <= 1e-9):
+        raise ValueError('closed course needs distinct consecutive waypoints')
+    return waypoints
 
 
 def prepare_warm_start(state, observation, cfg):
