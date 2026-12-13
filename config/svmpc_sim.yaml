@@ -1,0 +1,21 @@
+# svmpc_node.py in the f1tenth_gym_ros simulator, any map. The track is chosen per run:
+#   python3 mppi/scripts/svmpc_node.py --ros-args --params-file config/svmpc_sim.yaml -p track:=levine
+# Every SVMPCConfig field can be set here (or with -p) by its lowercase name.
+svmpc_node:
+  ros__parameters:
+    odom_topic: /ego_racecar/odom
+    scan_topic: /scan
+    drive_topic: /drive
+    collision_topic: /ego_racecar/collision
+    # sim odom is base_link (rear axle); sim.yaml mounts the LiDAR 0.275 m ahead
+    lidar_offset: 0.275
+    scan_stride: 4
+    scan_max_range: 6.0
+    # gym speed loop is P with gain ~4.75 accelerating
+    speed_lead_time: 0.2
+
+    max_speed: 2.0
+    # turning length = wb + understeer v^2, fit to the gym ST car (blank map, steady turns)
+    understeer: 0.0037
+    # backs out where no forward arc clears an obstacle (the LiDAR is blind behind)
+    min_speed: -0.5
