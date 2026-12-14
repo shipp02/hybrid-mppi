@@ -121,9 +121,19 @@ class RouteTracker(AcadosTracker):
                 self.solver.cost_set(stage, 'W', weights)
 
 
-def tracked_command(tracker, snapshot, tick, predicted, previous, course):
+def align_plan(plan, age, car, cfg, align='elapsed'):
+    """Start the plan at its age, at the car (interpolated), or at the planned point nearest it."""
+    if align == 'snap':
+        nearest = np.argmin(np.linalg.norm(plan[0][:, :2]-car[:2], axis=1))
+        age = (nearest+.5)*cfg.DT  # mid-step, so flooring to whole steps returns this index
+    states, controls, corridor, _, _ = align_corridor_horizon(
+        *plan, age, cfg, x0=car, continuous=align == 'nearest')
+    return states, controls, corridor
+
+
+def tracked_command(tracker, snapshot, tick, predicted, previous, course, align='elapsed'):
     origin, plan = snapshot
-    states, controls, corridor, _, _ = align_corridor_horizon(*plan, (tick-origin)*PERIOD, tracker.cfg)
+    states, controls, corridor = align_plan(plan, (tick-origin)*PERIOD, predicted, tracker.cfg, align)
     reference = states
     if isinstance(tracker, RouteTracker):
         reference = c.build_reference(predicted, course, tracker.cfg).copy()
@@ -137,7 +147,7 @@ def tracking_sample(pose, route, t, steer):
     x, y, tangent, _ = route[i]
     lateral = (pose[1]-y)*np.cos(tangent)-(pose[0]-x)*np.sin(tangent)
     heading = np.angle(np.exp(1j*(pose[2]-tangent)))
-    return t, lateral, np.rad2deg(heading), steer, pose[3]
+    return t, lateral, np.rad2deg(heading), steer, pose[3], pose[0], pose[1]
 
 
 class CommandPredictor:
@@ -169,7 +179,7 @@ class CommandPredictor:
 
 
 def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=False, route_cost=False,
-               history_delay=None):
+               history_delay=None, align='elapsed'):
     plant = Plant(cfg, lag)
     planner = Planner(cfg, params, route, laser, args.seed)
     tracker_type = RouteTracker if route_cost else AcadosTracker
@@ -193,7 +203,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
         snapshot = planner.latest(tick, pose, predicted)
         if snapshot is not None:
             try:
-                previous = tracked_command(tracker, snapshot, tick, predicted, previous, planner.course)
+                previous = tracked_command(tracker, snapshot, tick, predicted, previous, planner.course, align)
             except (ValueError, RuntimeError) as exc:
                 return np.asarray(logs), f'first rejection at {tick*PERIOD:.2f}s: {exc}'
         logs.append(tracking_sample(pose, route, tick*PERIOD, previous[1]))
