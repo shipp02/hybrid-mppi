@@ -39,7 +39,7 @@ class MPPIConfig:
     Rd: tuple = (0.01, 1.0)  # input difference cost [a, delta]
     OBSTACLE_WEIGHT: float = 10.0  # scale of the blocked-cell penalty
 
-    # Hybrid MPPI-MPC (MPPI-IPDDP, arXiv 2208.02439), tracker_reference:=corridor:
+    # Hybrid MPPI-MPC (arXiv 2208.02439 inspiration), tracker_reference:=corridor:
     # MPC smooths controls inside balls around MPPI, retaining MPPI speed targets.
     CORRIDOR_R_MAX: float = 0.5  # largest ball radius [m] (paper r_max)
     CORRIDOR_Q: float = 0.0  # optional MPC position regularizer toward ball centers

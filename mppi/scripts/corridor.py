@@ -1,7 +1,7 @@
 """Clearance-based corridor around MPPI and optional spline projection helpers.
 
-Hybrid MPPI-MPC after MPPI-IPDDP (Kim et al., arXiv 2208.02439): MPPI gives a
-coarse plan, and balls B_r(c) around it softly constrain the smoothing MPC.
+Hybrid MPPI-MPC, inspired by Kim et al. (arXiv 2208.02439): MPPI gives a
+coarse plan, and balls B_r(c) around it softly constrain the acados smoothing MPC.
 Corridor mode preserves MPPI speed targets without tracking race-line XY/yaw.
 
 The paper inflates each ball by sampling (eq. 27). Here each ball keeps its center
