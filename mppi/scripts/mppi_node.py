@@ -1883,7 +1883,7 @@ class MPPI(Node):
                 return
 
         self._last_tracker_action = tracked[0].copy()
-        self._last_tracker_action_mono = time.monotonic()
+        self._last_tracker_action_mono = solve_mono  # interval to the next command includes its solve
         if self._last_mpc_solve_mono is not None:
             self._async_stats.record('mpc_period_ms', (solve_mono - self._last_mpc_solve_mono) * 1e3)
         self._last_mpc_solve_mono = solve_mono

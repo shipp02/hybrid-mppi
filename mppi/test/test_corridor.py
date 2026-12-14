@@ -519,6 +519,19 @@ class AsyncCorridorTest(unittest.TestCase):
         self.assertLessEqual(node._publish_drive.call_args.kwargs['dt'], 0.05)
         node._publish_stop.assert_not_called()
 
+        # Solve time is part of the command interval: ticks 20 ms apart integrate 20 ms.
+        clock = [time.monotonic()]
+        def slow_solve(*args, **kwargs):
+            clock[0] += 0.015
+            return node.tracker.solve.return_value
+        node.tracker.solve.side_effect = slow_solve
+        with patch.object(c.time, 'monotonic', lambda: clock[0]):
+            node._async_mpc_tick(types.SimpleNamespace(nanoseconds=1_080_000_000))
+            clock[0] += 0.005
+            node._async_mpc_tick(types.SimpleNamespace(nanoseconds=1_100_000_000))
+        node.tracker.solve.side_effect = None
+        self.assertAlmostEqual(node._publish_drive.call_args.kwargs['dt'], 0.02)
+
         bad_snapshot = c.CorridorPlanSnapshot(
             states, controls, (states[:, :2].copy(), np.array([0., 0.4, 0.4, 0.4])),
             time.monotonic(), 2_000_000_000, 2, np.array([1, 0, 0, 0]), 5.0)
