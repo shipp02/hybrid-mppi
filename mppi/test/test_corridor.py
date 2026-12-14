@@ -290,7 +290,7 @@ class TrackerCorridorTest(unittest.TestCase):
 class AsyncSteeringHistoryTest(unittest.TestCase):
     def test_substep_reversal_and_stop_are_replayed_at_actual_publish_times(self):
         cfg = c.MPPIConfig(DT=.05, STEERING_DELAY_S=.02)
-        history = c.SentSteeringHistory(cfg.steering_delay_steps, cfg.DT, cfg.STEERING_DELAY_S)
+        history = c.SentSteeringHistory(cfg.STEERING_DELAY_S)
         history.record(0, .2)  # active at left edge, even though published earlier
         history.record(90_000_000, -.2)
         history.record(95_000_000, 0.)  # stop command cancels steering when it arrives
@@ -303,7 +303,7 @@ class AsyncSteeringHistoryTest(unittest.TestCase):
 
     def test_no_history_is_neutral_and_zero_delay_does_not_advance_pose(self):
         cfg = c.MPPIConfig(STEERING_DELAY_S=.18)
-        history = c.SentSteeringHistory(cfg.steering_delay_steps, cfg.DT, cfg.STEERING_DELAY_S)
+        history = c.SentSteeringHistory(cfg.STEERING_DELAY_S)
         measured = np.array([1., 0., 0., 2.])
         np.testing.assert_allclose(history.predict_at_actuation(measured, 0, cfg), [1.36, 0., 0., 2.])
         np.testing.assert_array_equal(history.predict_at_actuation(measured, 0, c.MPPIConfig()), measured)
@@ -347,12 +347,16 @@ class NodeCorridorTest(unittest.TestCase):
     def test_corridor_payload_uses_mppi_nominal_without_spline_projection(self):
         node = self.make_node()
         nominal = jnp.array([[0., 0., .2, 1.], [.1, .1, .3, 1.1], [.2, .1, .3, 1.2]])
-        result = c.ControlResult(node.control_state, None, jnp.zeros(2), None)
         balls = (nominal[:, :2], jnp.full(3, .5))
-        with patch.object(c, 'tracking_control_step', return_value=(result, nominal)), \
+        solution = c.OptimizationResult(node.control_state, None, None)
+        with patch.object(c, 'prepare_warm_start', return_value=node.control_state), \
+                patch.object(c, 'advance_obstacle_grid', return_value=None), \
+                patch.object(c, 'optimize_controls', return_value=solution), \
+                patch.object(c, 'simulate', return_value=nominal), \
                 patch.object(c, 'plan_corridor', return_value=balls):
             output, seed, _ = c.corridor_control_step.__wrapped__(
-                node.control_state, self.observation(), None, None, node.config, jnp.zeros(3))
+                node.control_state, self.observation(), jnp.zeros((3, 4)), None, node.config,
+                jnp.zeros(3))
         np.testing.assert_array_equal(output.reference, nominal)
         np.testing.assert_array_equal(seed, nominal)
 
@@ -428,7 +432,7 @@ class AsyncCorridorTest(unittest.TestCase):
             nominal[:, 0] = np.arange(plan_cfg.H + 1, dtype=np.float32)
             nominal[:, 3] = 1.5
             corridor = (nominal[:, :2].copy(), np.full(plan_cfg.H + 1, 0.4, dtype=np.float32))
-            result = c.ControlResult(ctrl_state, current_grid, jnp.zeros(2), None,
+            result = c.ControlResult(ctrl_state, current_grid,
                                      selection_metrics=np.array([1, 0, 0, 0]))
             return result, nominal, corridor
 
@@ -470,7 +474,7 @@ class AsyncCorridorTest(unittest.TestCase):
         node = object.__new__(c.MPPI)
         node.config = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_ASYNC=True, CORRIDOR_MAX_SHIFT_STEPS=2,
                                    STEERING_DELAY_S=0.075, DELAY_COMPENSATION=0.5)
-        node._steering_history = c.SentSteeringHistory(2, 0.05, 0.075)
+        node._steering_history = c.SentSteeringHistory(0.075)
         node._steering_history.record(1_000_000_000, 0.2)
         node.tracker_reference = 'corridor'
         node.tracker = Mock()
@@ -510,7 +514,6 @@ class AsyncCorridorTest(unittest.TestCase):
         np.testing.assert_array_equal(solve_args[0], submitted.x0)
         self.assertAlmostEqual(solve_args[0][2], 0.06 * np.tan(0.2) / node.config.WB)
         np.testing.assert_array_equal(submitted.scan_pose, obs.x0[:3])
-        self.assertIsNone(submitted.steering_prefix)
         np.testing.assert_array_equal(submitted.previous_control, [0., 0.])
         self.assertNotIn('dt_cmd', solve_kwargs)
         node._publish_drive.assert_called_once()

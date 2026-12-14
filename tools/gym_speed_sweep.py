@@ -90,7 +90,7 @@ def drive(cfg, params, route, laser, args, plant):
     planner = sim.Planner(cfg, params, route, laser, args.seed, history_cfg)
     tracker = sim.AcadosTracker(cfg, max_steer_rate=params['tracker_max_steer_rate'],
                                 export_directory=args.solver, generate=False)
-    history = sim.c.SentSteeringHistory(history_cfg.steering_delay_steps, cfg.DT, plant.lag)
+    history = sim.c.SentSteeringHistory(plant.lag)
     speed_at = np.asarray(planner.course.waypoints)
     previous, rows, moved = np.zeros(2), [], 0.
     for tick in range(int(args.seconds/sim.PERIOD)):
@@ -153,7 +153,7 @@ def summarize(trace, outcome, route):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path,
-                        default=sim.ROOT/'config/car_config_kinematic_async_mpc.yaml')
+                        default=sim.ROOT/'config/car_config.yaml')
     parser.add_argument('--map', type=Path, default=sim.ROOT.parent/'mppi-lab/levineAmazing.yaml')
     parser.add_argument('--solver', type=Path, required=True, help='built native solver directory')
     parser.add_argument('--levels', nargs='+', default=['4:1.6', '5:3', '6:4', '7:5', '8:6.5'],

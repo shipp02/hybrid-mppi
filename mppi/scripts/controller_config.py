@@ -77,7 +77,7 @@ class MPPIConfig:
     GRIP_MARGIN: float = 0.8  # fraction of lateral grip used for course speed planning
     POSE_FORWARD_OFFSET: float = 0.0  # >0: measured pose is this far ahead of rear axle [m]
     STEERING_CURVATURE_GAIN: float = 1.0  # Applied to tan(steering + offset) / WB in MPPI/MPC
-    STEERING_DELAY_S: float = 0.0  # Steering dead time for direct kinematic MPPI
+    STEERING_DELAY_S: float = 0.0  # Steering dead time
     STOP_STEER_RELEASE_SPEED: float = 0.1  # center stop steering only below this measured |v| [m/s]
     STEERING_OFFSET: float = 0.0  # kinematic: wheels point this much left of the command [rad]
     MIN_STEER: float = -0.35  # minimum steering angle [rad]
@@ -91,10 +91,6 @@ class MPPIConfig:
     # Obstacles (kinematic)
     STOP_MARGIN: float = 0.3  # kinematic: brake to stop this far before an obstacle on the plan [m]
     CLEARANCE_WEIGHT: float = 0.0  # cost of coming near obstacles/walls (inside distance_cap)
-
-    @property
-    def steering_delay_steps(self):
-        return math.floor(self.STEERING_DELAY_S / self.DT + 0.5)
 
     def __post_init__(self):
         """Reject unusable settings before tracing any rollout."""
@@ -161,5 +157,5 @@ class MPPIConfig:
         if not math.isfinite(self.STEERING_DELAY_S) or self.STEERING_DELAY_S < 0:
             raise ValueError('steering_delay_s must be finite and nonnegative')
         if self.STEERING_DELAY_S:
-            if self.STEERING_DELAY_S >= self.H * self.DT or self.steering_delay_steps >= self.H:
+            if self.STEERING_DELAY_S >= self.H * self.DT:
                 raise ValueError('steering delay must be shorter than the rollout horizon')

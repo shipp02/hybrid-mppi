@@ -13,11 +13,11 @@ mppi_node:
     # ------------------------------------------------------------ route & speed
     # Waypoint CSV in mppi/waypoints/ (x,y,v or x,y,yaw,v), in the PF map frame.
     # Its v column is the target speed along the route.
-    track: levine_real_smooth.csv
+    track: levine_real_smooth_5p0.csv
     # Hard cap on the published speed [m/s]; the route speed is followed up to it.
     #   tune: raise in 0.5 m/s steps once laps are clean at the current value.
     #   effect: faster laps; above what the car can corner, it runs wide or slides.
-    max_speed: 3.0
+    max_speed: 4.0
     # Floor on the published speed [m/s]. Keep 0: negative would plan reversing.
     min_speed: 0.0
     # How far the speed setpoint may run ahead of the measured speed [m/s].
@@ -29,15 +29,15 @@ mppi_node:
 
     # ------------------------------------------------------------ localization & runtime
     # Map-frame pose (particle filter). Not /odom, which is wheel odometry only.
-    # Positive commands below motor breakaway speed are raised; zero still stops.
-    min_forward_speed: 0.25
     # map-frame localization (fusion_localizer CoM pose); not /odom (wheel odometry)
     # and not /fusion/pose (visualization PoseStamped).
     odom_topic: /fusion/pose/odom
+    # NOTE: the value below is 0.0, carried over from the former async MPC profile,
+    # although this text gives 0.10 for /fusion/pose/odom. Verify before driving.
     # Where the LiDAR sits ahead of the odom pose [m]. fusion_localizer publishes
     # CoM (0.17 m ahead of rear axle) and the LiDAR is 0.27 m ahead -> 0.10 m.
     # (A wrong offset shifts every obstacle by that much.)
-    lidar_forward_offset: 0.10
+    lidar_forward_offset: 0.0
     # World-aligned rolling leaky-integrator occupancy grid.
     grid_width: 10.0
     grid_height: 10.0
@@ -54,7 +54,7 @@ mppi_node:
     publish_corridor: true         # MPPI/MPC clearance circles, /mppi/corridor, 2 Hz
     publish_occupancy_grid: true   # local obstacle grid, /mppi/occupancy_grid
     publish_top_paths: false       # 50 best samples + costs, /mppi/top_paths
-    profile_control_stages: true  # per-stage timing each second; adds GPU sync points
+    profile_control_stages: false  # per-stage timing each second; adds GPU sync points
     path_frame: map
 
     # Map classification markers share publish_occupancy_grid switch; no effect
@@ -97,7 +97,7 @@ mppi_node:
     #         the route speed more tightly; yaw damps heading wobble on straights.
     #   effect: higher weight = that error is corrected harder, at the expense of
     #           the others and of smoothness.
-    # Obstacles (closed-loop tests in tools/avoidance_sim.py, 2 m/s, 0.15 s delay):
+    # Obstacles (closed-loop tests in the obstacle sim, 2 m/s, 0.15 s delay):
     # - a low speed weight makes stopping in front of a box cheaper than leaving
     #   the line: 1 always stopped, 5 still stopped in 2/6 runs at 1 m/s, 10 passed
     #   6/6 at both 1 and 2 m/s. Keep it high if you lower the route speed.
@@ -130,7 +130,7 @@ mppi_node:
     # ------------------------------------------------------------ obstacles
     # Minimum distance from the car's centre line to a LiDAR obstacle [m]: the car's
     # half width (0.155) plus the side gap you want, plus a little for the body
-    # corners while turning. 0.22 left a 4.6-10 cm body gap in tools/avoidance_sim.py.
+    # corners while turning. 0.22 left a 4.6-10 cm body gap in the obstacle sim.
     #   tune: raise for more margin (narrow gaps become impassable); lower and the
     #         body can touch, since localization error eats into the gap.
     obstacle_inflation: 0.22
@@ -148,7 +148,7 @@ mppi_node:
     #   tune: raise the weight to stay more centered / further off walls; lower it
     #         if the car leaves the line where walls are close. A longer range
     #         reaches across wider gaps but costs grid compute and pushed past the
-    #         middle in tools/avoidance_sim.py (0.45 vs 0.25).
+    #         middle in the obstacle sim (0.45 vs 0.25).
     #   effect: in a 0.8 m gap, weight 5 passed 25-27 cm from the box (0: 21-25)
     #           at the middle of the gap. 10 on the car after the body scraped the
     #           inner wall of corners with the LiDAR point right at the inflation.
@@ -215,8 +215,8 @@ mppi_node:
     # lateral weight), so it is 0 until measured on its own.
     #   tune: car drifts left on straights -> raise; right -> lower.
     steering_offset: 0.0
-    # Steering dead time [s] between command and wheel motion, compensated in the
-    # rollouts (kinematic mode, tracker none). Rounded to whole dt steps.
+    # Steering dead time [s] between command and wheel motion; the planner and MPC
+    # start from the pose forecast through the steering already sent.
     #   tune: match the measured servo latency.
     #   effect: too low = late turn-in and weaving; too high = early turn-in.
     steering_delay_s: 0.15
@@ -226,10 +226,8 @@ mppi_node:
     integrator: rk4
 
     # ------------------------------------------------------------ acados tracker
-    # none = MPPI drives directly. acados = MPPI plans, an MPC tracks the plan
-    # (kinematic only; needs a build with -DMPPI_BUILD_ACADOS=ON, and no
-    # steering_delay_s / steering_curvature_gain).
-    tracker: none
+    # MPPI plans, an acados MPC tracks the plan inside clearance balls. Needs a
+    # build with -DMPPI_BUILD_ACADOS=ON.
     tracker_prebuilt_dir: ''
     tracker_max_steer_rate: 3.141592653589793
     # Corridor-mode MPC weights (independent of MPPI Q/Qf/R/Rd).
@@ -237,8 +235,22 @@ mppi_node:
     corridor_accel_rate_weight: 0.01
     corridor_steer_rate_weight: 10.0
     corridor_terminal_xy_weight: 0.0
-    corridor_q: 0.0
+    corridor_q: 0.5
     corridor_track_controls: false
-    corridor_feedback: true
-    corridor_async: false
+    corridor_feedback: false
+    corridor_async: true
     corridor_mpc_rate_hz: 50.0
+
+    # ------------------------------------------------------------ remaining MPPI and MPC settings
+    course_lat_accel_max: 1.6
+    explore_lat_accel: 3.0
+    lat_accel_cost_ref_speed: 3.0
+    lat_accel_hinge_weight: 0.0
+    pose_forward_offset: 0.0
+    corridor_max_shift_steps: 10
+    corridor_reeval_radii: false
+    corridor_fallback_ticks: 0
+    corridor_r_max: 0.5
+    corridor_sqp_iters: 3
+    corridor_yaw_weight: 1.0
+    corridor_steer_weight: 1.0

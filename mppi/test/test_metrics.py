@@ -51,25 +51,19 @@ class MetricsTest(unittest.TestCase):
             metrics._publishers['fallback_used'].publish.assert_called_once_with(
                 types.SimpleNamespace(data=0.))
 
-    def test_callback_forwards_resident_metrics_in_direct_and_tracker_paths(self):
+    def test_callback_forwards_resident_metrics(self):
         selection = jnp.array([False, True, False, True])
-        result = types.SimpleNamespace(selection_metrics=selection)
-        for tracker in (None, Mock()):
-            node = object.__new__(controller.MPPI)
-            node.get_clock = Mock()
-            node._prepare_control_observation = Mock(return_value=Mock())
-            node.tracker = tracker
-            node.control_state = node.course = node.grid = node.config = Mock()
-            node.publish_selected_paths_enabled = node.publish_top_paths_enabled = False
-            node._publish_control_result = Mock()
-            node._track_and_publish = Mock(return_value=result)
-            node._publish_metrics = Mock()
-            node._log_control_stats = Mock()
-            with patch.object(controller, 'control_step', return_value=result), \
-                    patch.object(controller, 'build_reference', return_value=Mock()):
-                node.control_callback()
-            node._publish_metrics.assert_called_once()
-            self.assertIs(node._publish_metrics.call_args.args[-1], selection)
+        node = object.__new__(controller.MPPI)
+        node.get_clock = Mock()
+        node._prepare_control_observation = Mock(return_value=Mock())
+        node.config = types.SimpleNamespace(CORRIDOR_ASYNC=False)
+        node._track_and_publish = Mock(
+            return_value=types.SimpleNamespace(selection_metrics=selection))
+        node._publish_metrics = Mock()
+        node._log_control_stats = Mock()
+        node.control_callback()
+        node._publish_metrics.assert_called_once()
+        self.assertIs(node._publish_metrics.call_args.args[-1], selection)
 
     def test_stamp_age(self):
         stamp = types.SimpleNamespace(sec=10, nanosec=500_000_000)

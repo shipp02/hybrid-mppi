@@ -74,13 +74,13 @@ class ControlStepTest(unittest.TestCase):
             obs.x0[0], obs.x0[1], *self.course.waypoints.T, cfg.DT, cfg.H,
             v0=obs.x0[3], max_accel=cfg.MAX_ACCEL)
         key, subkey = jax.random.split(state.key)
-        if cfg.COV_UPDATE:
-            U, std, samples, weights, _ = controller.mppi_step_cov(
-                subkey, U, std, obs.x0, ref, cfg, grid)
-        else:
-            U, samples, weights, _ = controller.mppi_step(
-                subkey, U, obs.x0, ref, cfg, grid)
-        return controller.ControllerState(key, U, std), grid, ref, samples, weights
+        if not cfg.COV_UPDATE:
+            std = jnp.broadcast_to(jnp.array(cfg.U_STD), std.shape)
+        U, updated_std, *_ = controller.mppi_update(subkey, U, std, obs.x0, ref, cfg, grid)
+        return controller.ControllerState(key, U, updated_std if cfg.COV_UPDATE else std), grid
+
+    def plan(self, state, obs, reference, cfg):
+        return controller.corridor_control_step(state, obs, reference, self.grid, cfg, obs.x0[:3])
 
     def test_parity_and_visualization(self):
         for covariance in (False, True):
@@ -89,40 +89,33 @@ class ControlStepTest(unittest.TestCase):
             for elapsed, reset in ((0., False), (0.017, False), (0.05, True)):
                 obs = self.observation._replace(
                     elapsed=jnp.float32(elapsed), reset=jnp.bool_(reset))
-                expected, grid, ref, samples, weights = self.legacy_step(state, obs, cfg)
-                for export_path in (False, True):
-                    with self.subTest(covariance=covariance, elapsed=elapsed,
-                                      reset=reset, export_path=export_path):
-                        host_ref = controller.build_reference(obs.x0, self.course, cfg)
-                        result = controller.control_step(
-                            state, obs, host_ref, self.grid, cfg, export_path=export_path)
-                        for actual, wanted in zip(result.state, expected):
-                            np.testing.assert_allclose(actual, wanted, rtol=2e-5, atol=2e-5)
-                        np.testing.assert_allclose(result.action, expected.U[0], atol=2e-5)
-                        np.testing.assert_array_equal(result.grid.occ, grid.occ)
-                        np.testing.assert_allclose(result.grid.free_distance, grid.free_distance)
-                        if export_path:
-                            np.testing.assert_allclose(result.path_xy, controller.simulate(
-                                obs.x0, result.state.U, cfg)[:, :2], atol=2e-5)
-                        else:
-                            self.assertIsNone(result.path_xy)
+                expected, grid = self.legacy_step(state, obs, cfg)
+                with self.subTest(covariance=covariance, elapsed=elapsed, reset=reset):
+                    host_ref = controller.build_reference(obs.x0, self.course, cfg)
+                    result, nominal, _ = self.plan(state, obs, host_ref, cfg)
+                    for actual, wanted in zip(result.state, expected):
+                        np.testing.assert_allclose(actual, wanted, rtol=2e-5, atol=2e-5)
+                    np.testing.assert_array_equal(result.grid.occ, grid.occ)
+                    np.testing.assert_allclose(result.grid.free_distance, grid.free_distance)
+                    np.testing.assert_allclose(
+                        nominal, controller.simulate(obs.x0, result.state.U, cfg), atol=2e-5)
                 state = expected
 
     def test_resident_dispatch_requires_no_host_transfers(self):
-        for export_path in (False, True):
-            args = (self.state, self.observation, self.reference, self.grid, self.cfg)
-            jax.block_until_ready(controller.control_step(*args, export_path=export_path))
-            with jax.transfer_guard('disallow'):
-                result = controller.control_step(*args, export_path=export_path)
-                jax.block_until_ready(result)
-            self.assertEqual(result.action.devices(), self.state.U.devices())
-            self.assertEqual(result.selection_metrics.devices(), self.state.U.devices())
-            self.assertEqual(result.selection_metrics.shape, (4,))
-            self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
+        scan_pose = jax.device_put(self.observation.x0[:3])
+        args = (self.state, self.observation, self.reference, self.grid, self.cfg, scan_pose)
+        jax.block_until_ready(controller.corridor_control_step(*args))
+        with jax.transfer_guard('disallow'):
+            result, _, _ = controller.corridor_control_step(*args)
+            jax.block_until_ready(result)
+        self.assertEqual(result.state.U.devices(), self.state.U.devices())
+        self.assertEqual(result.selection_metrics.devices(), self.state.U.devices())
+        self.assertEqual(result.selection_metrics.shape, (4,))
+        self.assertEqual(int(result.selection_metrics[:3].sum()), 1)
 
     def test_raceline_size_change_does_not_recompile_control_step(self):
         cfg = self.cfg
-        controller.control_step.clear_cache()
+        controller.corridor_control_step.clear_cache()
         courses = []
         for count in (21, 51, 137):
             theta = np.linspace(0, 2 * np.pi, count, endpoint=False, dtype=np.float32)
@@ -131,9 +124,8 @@ class ControlStepTest(unittest.TestCase):
                 np.full(count, 2.0, dtype=np.float32)))))
         for index, course in enumerate(courses):
             ref = controller.build_reference(self.observation.x0, course, cfg)
-            jax.block_until_ready(controller.control_step(
-                self.state, self.observation, ref, self.grid, cfg))
-            self.assertEqual(controller.control_step._cache_size(), 1, msg=f'index={index}')
+            jax.block_until_ready(self.plan(self.state, self.observation, ref, cfg))
+            self.assertEqual(controller.corridor_control_step._cache_size(), 1, msg=f'index={index}')
 
 
 class DeviceSelectionTest(unittest.TestCase):

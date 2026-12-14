@@ -14,7 +14,7 @@ from mcap_ros2.decoder import DecoderFactory
 import numpy as np
 import yaml
 
-from avoidance_sim import ROOT, c
+from sim_common import ROOT, c
 
 
 def replay_config(run):

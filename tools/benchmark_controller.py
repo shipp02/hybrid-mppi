@@ -103,7 +103,6 @@ def make_inputs(params, cfg, beams):
     observation = controller.ControlObservation(
         waypoints[0].astype(np.float32), synthetic_scan(beams, offset), np.float32(cfg.DT),
         np.bool_(False), np.float32(RANGE_MAX),
-        np.zeros(cfg.steering_delay_steps, np.float32) if cfg.steering_delay_steps else None,
     )
     return jax.device_put((state, grid, course, observation))
 

@@ -91,7 +91,7 @@ def write_results(traces, route, args):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path,
-                        default=sim.ROOT/'config/car_config_kinematic_async_mpc.yaml')
+                        default=sim.ROOT/'config/car_config.yaml')
     parser.add_argument('--map', type=Path, default=sim.ROOT.parent/'mppi-lab/levineAmazing.yaml')
     parser.add_argument('--solver', type=Path, required=True, help='native solver build directory')
     parser.add_argument('--generate', action='store_true', help='build the solver first')

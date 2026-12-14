@@ -114,16 +114,6 @@ def limit_kinematic_acceleration(x, u, cfg):
     return u.at[0].set(jnp.clip(accel, lower, upper))
 
 
-def apply_steering_delay(U, steering_prefix, steps):
-    """Convert planned steering commands to the inputs applied by the vehicle."""
-    if steps == 0:
-        return U
-    if steering_prefix is None or steering_prefix.shape != (steps,):
-        raise ValueError('steering prefix must contain one command per delay step')
-    applied = jnp.concatenate((steering_prefix, U[:-steps, 1]))
-    return U.at[:, 1].set(applied)
-
-
 def _pose_to_axle(x, offset):
     """Project measured pose [x, y, yaw, ...] backward along heading to rear axle."""
     return x.at[:2].add(-offset * jnp.array([jnp.cos(x[2]), jnp.sin(x[2])]))
@@ -136,7 +126,7 @@ def _axle_to_pose(states, offset):
     )
 
 
-def simulate(x0, U, cfg, steering_prefix=None):
+def simulate(x0, U, cfg):
     """
     Simulate one control sequence from x0
     :param x0: initial state, shape (NX,)
@@ -147,15 +137,14 @@ def simulate(x0, U, cfg, steering_prefix=None):
         next_state = step(carry, u, cfg)
         return next_state, next_state
 
-    applied = apply_steering_delay(U, steering_prefix, cfg.steering_delay_steps)
     use_lever = cfg.POSE_FORWARD_OFFSET != 0.0
     start = _pose_to_axle(x0, cfg.POSE_FORWARD_OFFSET) if use_lever else x0
-    _, states = jax.lax.scan(f, start, applied)
+    _, states = jax.lax.scan(f, start, U)
     trajectory = jnp.concatenate((start[jnp.newaxis, :], states), axis=0)
     return _axle_to_pose(trajectory, cfg.POSE_FORWARD_OFFSET) if use_lever else trajectory
 
 
-def rollout(x0, U, cfg, steering_prefix=None):
+def rollout(x0, U, cfg):
     """
     Simulate all T sampled control sequences from x0, in parallel
     :param x0: initial state, shape (NX,)
@@ -164,7 +153,7 @@ def rollout(x0, U, cfg, steering_prefix=None):
     """
     # TODO: vectorize simulate() over the first axis of U with jax.vmap
     #       (its in_axes say which axis of each argument to map over, None for none)
-    return jax.vmap(simulate, in_axes=(None, 0, None, None))(x0, U, cfg, steering_prefix)
+    return jax.vmap(simulate, in_axes=(None, 0, None))(x0, U, cfg)
 
 
 def trajectory_to_car_frame(ref_traj, x, y, yaw):
@@ -380,18 +369,18 @@ def mppi_weights(S, cfg, mask=None):
     return jax.nn.softmax(jnp.where(mask[:, None], scaled, -jnp.inf), axis=0)
 
 
-def plan_blocked_steps(U, x0, cfg, grid, steering_prefix=None):
+def plan_blocked_steps(U, x0, cfg, grid):
     """How many rollout steps of U put the body inside an inflated obstacle zone."""
-    nominal = simulate(x0, U, cfg, steering_prefix)
+    nominal = simulate(x0, U, cfg)
     return jnp.sum(~grid.is_free(nominal[1:]))
 
 
-def plan_collides(U, x0, cfg, grid, steering_prefix=None):
+def plan_collides(U, x0, cfg, grid):
     """Whether the rollout of U enters an inflated obstacle zone."""
-    return plan_blocked_steps(U, x0, cfg, grid, steering_prefix) > 0
+    return plan_blocked_steps(U, x0, cfg, grid) > 0
 
 
-def brake_before_collision(U, x0, cfg, grid, steering_prefix=None):
+def brake_before_collision(U, x0, cfg, grid):
     """Limit the speed when the plan runs into an obstacle ahead.
 
     Contact means the plan's path comes closer than half the car width (0.16 m) to
@@ -401,7 +390,7 @@ def brake_before_collision(U, x0, cfg, grid, steering_prefix=None):
     but never below a 0.3 m/s crawl: a limit of zero left the car stopped for good
     even while it was steering away.
     """
-    nominal = simulate(x0, U, cfg, steering_prefix)
+    nominal = simulate(x0, U, cfg)
     touching = grid.clearance(nominal[1:]) < 0.16
     ahead = touching & (jnp.cumsum(~touching) > 0)     # after the first step out of contact
     path_dist = jnp.cumsum(jnp.linalg.norm(jnp.diff(nominal[:, :2], axis=0), axis=1))
@@ -420,8 +409,7 @@ def reference_side(X, ref):
     return jnp.sign(jnp.mean(lateral, axis=1))
 
 
-def pass_on_one_side(U, weights, samples, X, S, costs, obstacle_costs, ref, x0, cfg, grid,
-                     steering_prefix=None):
+def pass_on_one_side(U, weights, samples, X, S, costs, obstacle_costs, ref, x0, cfg, grid):
     """Keep the weighted mean unless it collides more than needed; then average one side.
 
     With an obstacle on the route, passing left and passing right are equally good,
@@ -440,9 +428,9 @@ def pass_on_one_side(U, weights, samples, X, S, costs, obstacle_costs, ref, x0, 
     one_side = fewest & (side == side[best])
     side_weights = mppi_weights(S, cfg, one_side)
     side_mean = jnp.sum(side_weights[:, :, None] * samples, axis=0)
-    side_mean = jnp.where(plan_blocked_steps(side_mean, x0, cfg, grid, steering_prefix) > blocked[best],
+    side_mean = jnp.where(plan_blocked_steps(side_mean, x0, cfg, grid) > blocked[best],
                           samples[best], side_mean)
-    use_side = plan_blocked_steps(U, x0, cfg, grid, steering_prefix) > jnp.min(blocked)
+    use_side = plan_blocked_steps(U, x0, cfg, grid) > jnp.min(blocked)
     outputs = (jnp.where(use_side, side_mean, U), jnp.where(use_side, side_weights, weights))
     return (*outputs, use_side)
 
@@ -474,13 +462,13 @@ def build_mode_proposals(U, cfg, steer_scale=None):
     return proposals.at[:, :, 1].set(jnp.clip(steering, cfg.MIN_STEER, cfg.MAX_STEER))
 
 
-def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                         steer_scale=None, previous_control=None):
+def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steer_scale=None,
+                         previous_control=None):
     """One MPPI pass for one proposal, with one-side fallback and braking."""
     U_samples = sample_rollout_controls(key, U, U_std, x0, cfg, steer_scale=steer_scale)
 
     # 2. Simulate: roll out all T sequences from x0
-    X_samples = rollout(x0, U_samples, cfg, steering_prefix)
+    X_samples = rollout(x0, U_samples, cfg)
 
     parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
         X_samples, U_samples, ref, cfg, grid, previous_control)
@@ -494,8 +482,8 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     U_new = jnp.sum(weights[:, :, jnp.newaxis] * U_samples, axis=0)
     U_new, weights, fallback_used = pass_on_one_side(
         U_new, weights, U_samples, X_samples, S, C, parts['obstacle'], ref, x0, cfg,
-        grid, steering_prefix)
-    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix)
+        grid)
+    U_new = brake_before_collision(U_new, x0, cfg, grid)
 
     # Bonus: covariance update, Sigma_t = sum_k w[k, t] (u_k[t] - U_t)(u_k[t] - U_t)^T.
     # The truncated sampler draws each input independently, so it keeps the
@@ -514,22 +502,21 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     return ProposalUpdate(U_new, U_std_new, X_samples, weights, C, parts, fallback_used)
 
 
-def optimize_mppi_modes(key, proposals, U_std, x0, ref, cfg, grid, steering_prefix=None,
-                        steer_scale=None, previous_control=None):
+def optimize_mppi_modes(key, proposals, U_std, x0, ref, cfg, grid, steer_scale=None,
+                        previous_control=None):
     """Static three-way split preserves total rollout count, including remainders."""
     keys = jax.random.split(key, 3)
     counts = tuple(cfg.T // 3 + (mode < cfg.T % 3) for mode in range(3))
     return tuple(
         mppi_update_proposal(keys[mode], proposals[mode], U_std, x0, ref,
-                             replace(cfg, T=count), grid, steering_prefix=steering_prefix,
-                             steer_scale=steer_scale, previous_control=previous_control)
+                             replace(cfg, T=count), grid, steer_scale=steer_scale, previous_control=previous_control)
         for mode, count in enumerate(counts))
 
 
-def select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix=None, previous_control=None):
+def select_mode_plan(updates, x0, ref, cfg, grid, previous_control=None):
     """Compare complete plans using common raw objective, never average modes."""
     controls = jnp.stack([update.controls for update in updates])
-    trajectories = rollout(x0, controls, cfg, steering_prefix)
+    trajectories = rollout(x0, controls, cfg)
     parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
         trajectories, controls, ref, cfg, grid, previous_control)
     scores = jnp.sum(total_cost(parts), axis=1)
@@ -559,35 +546,21 @@ def combine_mode_outputs(updates, selected, export_top_paths):
     return outputs
 
 
-def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
-                export_top_paths=False, previous_control=None):
+def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, export_top_paths=False,
+                 previous_control=None):
     """One parallel MPPI pass per mode, followed by whole-plan selection."""
     if cfg.T < 3:
         raise ValueError('three-mode MPPI requires num_samples >= 3')
     if cfg.EXPLORE_LAT_ACCEL > 0.0:
-        nominal = simulate(x0, U, cfg, steering_prefix)
+        nominal = simulate(x0, U, cfg)
         steer_scale = steering_exploration_scale(jnp.abs(nominal[:-1, 3]), cfg)
     else:
         steer_scale = None
     proposals = build_mode_proposals(U, cfg, steer_scale=steer_scale)
     updates = optimize_mppi_modes(
-        key, proposals, U_std, x0, ref, cfg, grid, steering_prefix,
-        steer_scale=steer_scale, previous_control=previous_control)
-    selected = select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix, previous_control)
+        key, proposals, U_std, x0, ref, cfg, grid, steer_scale=steer_scale, previous_control=previous_control)
+    selected = select_mode_plan(updates, x0, ref, cfg, grid, previous_control)
     return combine_mode_outputs(updates, selected, export_top_paths)
-
-
-@partial(jax.jit, static_argnames=("cfg",))
-def mppi_step(key, U, x0, ref, cfg, grid, *, steering_prefix=None):
-    U_std = jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, cfg.NU))
-    U_new, _, X_samples, weights, selection = mppi_update(
-        key, U, U_std, x0, ref, cfg, grid, steering_prefix=steering_prefix)
-    return U_new, X_samples, weights, selection
-
-
-@partial(jax.jit, static_argnames=("cfg",))
-def mppi_step_cov(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None):
-    return mppi_update(key, U, U_std, x0, ref, cfg, grid, steering_prefix=steering_prefix)
 
 
 class ControllerState(NamedTuple):
@@ -602,7 +575,6 @@ class ControlObservation(NamedTuple):
     elapsed: jax.Array
     reset: jax.Array
     range_max: jax.Array | None = None
-    steering_prefix: jax.Array | None = None
     range_min: jax.Array | None = None
     scan_id: jax.Array | None = None
     scan_pose: jax.Array | None = None
@@ -620,8 +592,6 @@ class OptimizationResult(NamedTuple):
 class ControlResult(NamedTuple):
     state: ControllerState
     grid: og.OccupancyGrid
-    action: jax.Array
-    path_xy: jax.Array | None
     top_paths: TopPaths | None = None
     selection_metrics: jax.Array | None = None
     reference: jax.Array | None = None
@@ -739,24 +709,13 @@ def optimize_controls(state, observation, reference, grid, cfg, export_top_paths
     key, sample_key = jax.random.split(state.key)
     outputs = mppi_update(
         sample_key, state.U, state.U_std, observation.x0, reference, cfg, grid,
-        steering_prefix=observation.steering_prefix, export_top_paths=export_top_paths,
+        export_top_paths=export_top_paths,
         previous_control=observation.previous_control)
     U, updated_std, samples, weights, selection = outputs[:5]
     top_paths = outputs[5] if export_top_paths else None
     U_std = updated_std if cfg.COV_UPDATE else state.U_std
     return OptimizationResult(
         ControllerState(key, U, U_std), samples, weights, top_paths, selection)
-
-
-def select_control_outputs(solution, observation, reference, grid, cfg, export_path):
-    """Export only the selected XY path."""
-    path_xy = None
-    if export_path:
-        nominal = simulate(observation.x0, solution.state.U, cfg, observation.steering_prefix)
-        path_xy = nominal[:, :2]
-    return ControlResult(
-        solution.state, grid, solution.state.U[0], path_xy, solution.top_paths,
-        solution.selection_metrics, reference)
 
 
 def advance_obstacle_grid(grid, observation):
@@ -769,43 +728,26 @@ def advance_obstacle_grid(grid, observation):
         reset=observation.reset)
 
 
-@partial(jax.jit, static_argnames=("cfg", "export_path", "export_top_paths"))
-def control_step(state, observation, reference, grid, cfg, *, export_path=False,
-                 export_top_paths=False, scan_pose=None):
-    """One compiled dispatch; fixed-shape reference avoids recompiling on raceline edits."""
-    state = prepare_warm_start(state, observation, cfg)
-    grid = advance_obstacle_grid(grid, observation)
-    reference = jnp.asarray(reference, dtype=jnp.float32)
-    solution = optimize_controls(state, observation, reference, grid, cfg, export_top_paths)
-    return select_control_outputs(solution, observation, reference, grid, cfg, export_path)
-
-
-@partial(jax.jit, static_argnames=("cfg", "export_top_paths"))
-def tracking_control_step(state, observation, reference, grid, cfg, *, export_top_paths=False,
-                          scan_pose=None):
-    """Keep optimization on device; export only selected nominal, never sample batch."""
-    result = control_step(
-        state, observation, reference, grid, cfg, export_top_paths=export_top_paths,
-        scan_pose=scan_pose)
-    nominal = simulate(observation.x0, result.state.U, cfg)
-    return result, nominal
-
-
 @partial(jax.jit, static_argnames=("cfg", "export_top_paths"))
 def corridor_control_step(state, observation, reference, grid, cfg, scan_pose, *,
                           export_top_paths=False):
-    """Build MPPI plan and clearance corridor for control smoothing on the host.
+    """One compiled dispatch: MPPI plan and clearance corridor for the MPC.
 
     The nominal seeds the solver and supplies speed targets, not XY/yaw targets.
+    Only the nominal is exported, never the sample batch.
 
     scan_pose: measured pose the LiDAR grid was built at (the plan may start from
     a delay-compensated state).
     """
-    result, nominal = tracking_control_step(
-        state, observation, reference, grid, cfg, export_top_paths=export_top_paths,
-        scan_pose=scan_pose)
-    corridor = plan_corridor(nominal, scan_pose, result.grid, cfg)
-    return result._replace(reference=nominal), nominal, corridor
+    state = prepare_warm_start(state, observation, cfg)
+    grid = advance_obstacle_grid(grid, observation)
+    reference = jnp.asarray(reference, dtype=jnp.float32)
+    solution = optimize_controls(state, observation, reference, grid, cfg, export_top_paths)
+    nominal = simulate(observation.x0, solution.state.U, cfg)
+    corridor = plan_corridor(nominal, scan_pose, grid, cfg)
+    result = ControlResult(solution.state, grid, solution.top_paths, solution.selection_metrics,
+                           nominal)
+    return result, nominal, corridor
 
 
 def compensate_delay(x0, applied, cfg):
@@ -925,10 +867,8 @@ class ControlMetricsPublisher:
 class SentSteeringHistory:
     """Retain the delay window and the command already active at its start."""
 
-    def __init__(self, steps, dt, delay_s=0.):
-        self._steps = steps
-        self._step_ns = round(dt * 1e9)
-        self._window_ns = max(steps * self._step_ns, round(delay_s * 1e9))
+    def __init__(self, delay_s=0.):
+        self._window_ns = round(delay_s * 1e9)
         self._commands = []
 
     def record(self, stamp_ns, steering):
@@ -970,18 +910,6 @@ class SentSteeringHistory:
         chord = distance * np.sinc(turn / (2 * np.pi))
         mid = pose[2] + turn / 2
         pose[:3] += [chord * np.cos(mid), chord * np.sin(mid), turn]
-
-    def prefix_at(self, stamp_ns):
-        prefix = np.zeros(self._steps, dtype=np.float32)
-        if not self._commands or stamp_ns < self._commands[-1][0]:
-            return prefix
-        stamps, angles = zip(*self._commands)
-        queries = stamp_ns - self._step_ns * np.arange(self._steps, 0, -1)
-        indices = np.searchsorted(stamps, queries, side='right') - 1
-        known = indices >= 0
-        prefix[known] = np.asarray(angles, dtype=np.float32)[indices[known]]
-        return prefix
-
 
 def export_occupancy_grid(path_publisher, grid, last_export, now_ns):
     """Export raw occupancy cells at debug rate without blocking control."""
@@ -1233,11 +1161,9 @@ class MPPI(Node):
         self.declare_parameter('odom_topic', '')
         track = self.get_parameter('track').value
         self.config = self._declare_controller_config()
-        self.declare_parameter('tracker', 'none')
         self.declare_parameter('tracker_prebuilt_dir', '')
         self.declare_parameter('tracker_max_steer_rate', float(np.pi))
-        self._steering_history = SentSteeringHistory(
-            self.config.steering_delay_steps, self.config.DT, self.config.STEERING_DELAY_S)
+        self._steering_history = SentSteeringHistory(self.config.STEERING_DELAY_S)
 
         # corridor: smooth controls inside MPPI balls while preserving MPPI speed;
         # no race-line XY/yaw tracking. Smoothed controls seed the next MPPI step.
@@ -1247,16 +1173,14 @@ class MPPI(Node):
             raise ValueError('tracker_reference must be corridor')
         self.declare_parameter('profile_control_stages', False)
         self.profiler = StageProfiler(self.get_parameter('profile_control_stages').value)
-        if (self.config.STEERING_DELAY_S and self.get_parameter('tracker').value != 'none'
-                and not self.config.CORRIDOR_ASYNC):
+        if self.config.STEERING_DELAY_S and not self.config.CORRIDOR_ASYNC:
             raise ValueError('tracker steering_delay_s requires async corridor MPC')
         self.tracker = self._create_tracker()
         if self._is_async_corridor():
             self.get_logger().info(f'Async steering history forecast: {self.config.STEERING_DELAY_S:.3f} s')
             if self.config.DELAY_COMPENSATION:
                 self.get_logger().warning('delay_compensation ignored for async corridor MPC; use steering_delay_s')
-        if self.tracker is not None:
-            self.tracker.profiler = self.profiler
+        self.tracker.profiler = self.profiler
         self._last_tracker_action = np.zeros(2)
         self._last_tracker_action_mono = None
         self._last_drive_command = np.zeros(2)  # [steering, speed setpoint]
@@ -1433,12 +1357,7 @@ class MPPI(Node):
         return marker
 
     def _create_tracker(self):
-        """Optional host solver; default MPPI path needs no acados installation."""
-        tracker = self.get_parameter('tracker').value
-        if tracker == 'none':
-            return None
-        if tracker != 'acados':
-            raise ValueError('tracker must be none or acados')
+        """Load the prebuilt acados solver that tracks the MPPI plan."""
         from acados_tracker import AcadosTracker
         prebuilt_directory = self.get_parameter('tracker_prebuilt_dir').value
         if not prebuilt_directory:
@@ -1484,24 +1403,14 @@ class MPPI(Node):
     def _warm_up(self):
         """Compile only after the actual sensor geometry is available."""
         start = time.perf_counter()
-        async_corridor = self._is_async_corridor()
         observation = ControlObservation(
             np.zeros(self.config.NX, dtype=np.float32),
             np.zeros(self.grid.spec.num_beams, dtype=np.float32),
             np.float32(self.config.DT), np.bool_(False),
-            steering_prefix=(np.zeros(self.config.steering_delay_steps, dtype=np.float32)
-                             if self.config.steering_delay_steps and not async_corridor else None),
-            previous_control=np.zeros(self.config.NU, dtype=np.float32) if async_corridor else None,
+            previous_control=(np.zeros(self.config.NU, dtype=np.float32)
+                              if self._is_async_corridor() else None),
         )
-        if self.tracker is None:
-            reference = build_reference(observation.x0, self.course, self.config)
-            result = control_step(
-                self.control_state, observation, reference, self.grid,
-                self.config, export_path=self.publish_selected_paths_enabled,
-                export_top_paths=self.publish_top_paths_enabled)
-        else:
-            result = self._plan_for_tracker(observation, observation.x0)
-        jax.block_until_ready(result)
+        jax.block_until_ready(self._plan_for_tracker(observation, observation.x0))
         self.get_logger().info(
             f'MPPI ready: JAX warmup took {time.perf_counter() - start:.3f} s; {self.config}')
 
@@ -1624,9 +1533,7 @@ class MPPI(Node):
         return True
 
     def _is_async_corridor(self):
-        return (getattr(self, 'tracker', None) is not None
-                and getattr(self, 'tracker_reference', None) == 'corridor'
-                and self.config.CORRIDOR_ASYNC)
+        return self.config.CORRIDOR_ASYNC
 
     def _ensure_async_planner(self):
         if self._async_planner is None:
@@ -1634,7 +1541,7 @@ class MPPI(Node):
                 self.control_state,
                 self.grid,
                 self.course,
-                replace(self.config, STEERING_DELAY_S=0.),  # history already applied on host
+                self.config,
                 path_publisher=getattr(self, 'path_publisher', None),
                 publish_selected=self.publish_selected_paths_enabled,
                 publish_grid=self.publish_occupancy_grid_enabled,
@@ -1653,18 +1560,7 @@ class MPPI(Node):
         if observation is None:
             return
         control_start = time.perf_counter()
-        if self.tracker is None:
-            reference = build_reference(observation.x0, self.course, self.config)
-            with self.profiler.measure('gpu.direct_complete'):
-                result = control_step(
-                    self.control_state, observation, reference, self.grid,
-                    self.config, export_path=self.publish_selected_paths_enabled,
-                    export_top_paths=self.publish_top_paths_enabled)
-                self.profiler.wait(result)
-            with self.profiler.measure('host.direct_readback_and_publish'):
-                self._publish_control_result(result, observation, now)
-        else:
-            result = self._track_and_publish(observation, now)
+        result = self._track_and_publish(observation, now)
         with self.profiler.measure('host.metrics'):
             self._publish_metrics(observation, control_start, now, result.selection_metrics)
         self._log_control_stats(control_start)
@@ -1722,10 +1618,9 @@ class MPPI(Node):
 
     def _plan_for_tracker(self, planning, scan_pose):
         """One compiled dispatch: MPPI plan and its clearance corridor."""
-        cfg = replace(self.config, STEERING_DELAY_S=0.) if self._is_async_corridor() else self.config
-        reference = build_reference(planning.x0, self.course, cfg)
+        reference = build_reference(planning.x0, self.course, self.config)
         return corridor_control_step(
-            self.control_state, planning, reference, self.grid, cfg,
+            self.control_state, planning, reference, self.grid, self.config,
             np.asarray(scan_pose, dtype=np.float32),
             export_top_paths=self.publish_top_paths_enabled)
 
@@ -1743,7 +1638,7 @@ class MPPI(Node):
             x0 = self._steering_history.predict_at_actuation(x0, now.nanoseconds, self.config)
         scan_pose = observation.x0[:3] if observation.scan_pose is None else observation.scan_pose
         planning = observation._replace(
-            x0=x0, steering_prefix=None, scan_pose=scan_pose,
+            x0=x0, scan_pose=scan_pose,
             previous_control=self._last_tracker_action.astype(np.float32))
         planner.submit(planning, scan_pose, now.nanoseconds)
         return planning.x0
@@ -1900,24 +1795,10 @@ class MPPI(Node):
         reset = self._sensor_reset
         self._sensor_reset = False
         self.last_x0 = x0.copy()
-        steering_prefix = (self._steering_history.prefix_at(now.nanoseconds)
-                           if self.config.steering_delay_steps and not self._is_async_corridor() else None)
         return ControlObservation(
             x0.astype(np.float32), scan.ranges, np.float32(elapsed), np.bool_(reset),
-            np.float32(scan.range_max), steering_prefix, np.float32(scan.range_min),
+            np.float32(scan.range_max), np.float32(scan.range_min),
             np.int32(scan.sequence), scan.pose)
-
-    def _publish_control_result(self, result, observation, now):
-        """Keep persistent arrays resident; read back only publication outputs."""
-        self.control_state = result.state
-        self.grid = result.grid
-        self._publish_occupancy_grid(observation, now)
-        action = jax.device_get(result.action)
-        self._publish_drive(action, observation.x0, now)
-        if self.publish_selected_paths_enabled:
-            path_xy = jax.device_get(result.path_xy)
-            self.path_publisher.history.try_record(path_xy, now.nanoseconds)
-        self._publish_top_paths(result.top_paths, now)
 
     def _publish_occupancy_grid(self, observation, now):
         """Export only raw cells at debug rate; child builds the ROS message."""

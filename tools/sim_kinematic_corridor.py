@@ -14,7 +14,7 @@ import numpy as np
 from PIL import Image
 import yaml
 
-from avoidance_sim import BEAM_ANGLES, ROOT, c, load_config
+from sim_common import BEAM_ANGLES, ROOT, c, load_config
 from acados_tracker import AcadosTracker
 from plan_alignment import align_corridor_horizon
 
@@ -178,7 +178,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
     tracker = tracker_type(replace(cfg, CORRIDOR_STEER_RATE_WEIGHT=weight),
         max_steer_rate=params['tracker_max_steer_rate'], export_directory=args.solver, generate=generate)
     predictor = CommandPredictor(cfg, args.predict_delay)
-    history = c.SentSteeringHistory(history_cfg.steering_delay_steps, cfg.DT, history_delay or 0.)
+    history = c.SentSteeringHistory(history_delay or 0.)
     previous, logs = np.zeros(2), []
     dt_cmd = PERIOD  # as on the car: solve start to solve start
     for tick in range(int(args.seconds/PERIOD)):
