@@ -198,17 +198,18 @@ mppi_node:
 
     # ------------------------------------------------------------ vehicle model (kinematic)
     # Understeer and grip limit, for MPPI (clips yaw rate) and the tracker (soft constraint).
-    understeer: 0.012          # effective wheelbase grows by understeer * v^2
-    max_lat_accel: 4.0         # hard lateral acceleration limit [m/s^2]
-    grip_margin: 0.85          # closed-route speed planning uses 3.4 m/s^2
+    # Fitted to the 20261208 and 20261210 bags with tools/fit_yaw_response.py, together
+    # with steering_curvature_gain: re-fit all three together. The limit is the least certain.
+    understeer: 0.028          # effective wheelbase grows by understeer * v^2
+    max_lat_accel: 3.1         # hard lateral acceleration limit [m/s^2]
+    grip_margin: 0.85          # closed-route speed planning uses at most 2.6 m/s^2
     # Wheelbase [m].
     wb: 0.33
-    # Scales the modeled yaw rate v*tan(steer)/wb. 1.0 = ideal geometry; 1.09245
-    # matches a measured 67-inch turning diameter at +-0.35 rad. (Fits to the PF
-    # yaw rate gave 1.17-1.44 but were inconsistent between runs.)
+    # Scales the modeled yaw rate v*tan(steer)/wb. 1.0 = ideal geometry; 1.19 is the
+    # low-speed gain fitted to the gyro (understeer then reduces it with speed).
     #   tune: if the car turns tighter than the plan (cuts inside), raise it; if it
     #         turns wider (runs outside), lower it. Re-measure after servo changes.
-    steering_curvature_gain: 1.09245
+    steering_curvature_gain: 1.19
     # The wheels point this much left of the command [rad], if the servo centre
     # is not trimmed (better fixed at the servo: vesc steering_angle_to_servo_offset).
     # A fit suggested +0.018, but the corner hits came from corner cutting (low
