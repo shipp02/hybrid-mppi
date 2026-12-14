@@ -178,3 +178,7 @@ Planned lateral acceleration stayed at or below the limit in the 99th percentile
 Limits: the "fitted values" row gives the controller the plant's own model apart from the lag, so it shows the failures came from the model mismatch in this sim, not that the car will now corner cleanly. Cross-track is still above stock gym's. Solve time with the extra constraint was not measured, in particular not on the Jetson.
 
 Tests: with `TRACKER_NATIVE_DIR` set, `test_corridor_objective_is_invariant_to_mppi_control_references` fails both before and after this change (it is skipped by default). `tools/acados_tracking_demo.py` calls `solve` without its required `reference`, also from before.
+
+### Config update
+
+User request: "Update the car config values". `config/car_config.yaml` now has `understeer: 0.028`, `max_lat_accel: 3.1`, `steering_curvature_gain: 1.19`. Its `course_lat_accel_max` stays 1.6, below the grip limit, so planned route speeds do not change. Fitted plant with the config as written (`--levels 4:1.6 --seeds 0 1 2`): 3/3 survived 45 s, peak cross-track 0.21–0.23 m, no rejected ticks. Not run on the car.
