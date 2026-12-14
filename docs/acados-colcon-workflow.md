@@ -3,7 +3,7 @@
 # Running
 
 ```
-ros2 launch mppi car_launch.py planner:=cascade tracker:=acados max_speed:=2.0
+ros2 launch hybrid_mppi car_launch.py max_speed:=2.0
 ```
 ```
 ```
@@ -64,7 +64,8 @@ Colcon compiles generated C natively and installs the library and JSON under
 `lib/mppi/acados_tracker/`. The node discovers this directory automatically.
 There is no runtime generation and no need to copy JSON or use the generated
 Makefile. acados remains an external dependency; colcon does not download it.
-`MPPI_BUILD_ACADOS` defaults OFF for ordinary MPPI builds without acados.
+The node always needs the tracker, so build with `-DMPPI_BUILD_ACADOS=ON`; the option
+still defaults OFF so the package compiles on machines without acados.
 
 ## Run
 
@@ -73,12 +74,10 @@ For the checked-in 40-step, 6 m/s formulation:
 ```bash
 ros2 run hybrid_mppi mppi_node.py --ros-args \
   -p odom_topic:=/ego_racecar/odom \
-  -p tracker:=acados -p use_cpu:=true -p horizon:=40 -p max_speed:=6.0
+  -p use_cpu:=true -p horizon:=40 -p max_speed:=6.0
 ```
 
-On the car, set `tracker: acados`, `horizon` and `max_speed` in
-`config/car_config.yaml` (with `steering_delay_s: 0.0` and
-`steering_curvature_gain: 1.0`, which the tracker does not support) and run
+On the car, the settings are in `config/car_config.yaml`; run
 `ros2 launch hybrid_mppi car_launch.py`.
 
 For a 1 m/s test, first generate with `--max-speed 1.0`, commit and rebuild, then

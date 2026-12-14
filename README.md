@@ -10,8 +10,8 @@ ros2 run hybrid_mppi mppi_node.py --ros-args      -p odom_topic:=/pf/pose/odom  
 ```
 ```
 
-Experimental direct slip-aware control: [dynamic MPPI setup and limitations](docs/dynamic-mppi.md).
-Kinematic mode remains the default.
+Control pipeline: a kinematic MPPI planner on its own thread, tracked by an acados MPC
+on odometry. The autograder launch files run the two in sequence in one callback.
 
 ## I. Learning Goals
 

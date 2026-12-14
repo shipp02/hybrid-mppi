@@ -6,7 +6,7 @@ Take inspiration from `../mppi-sv/tools/svmpc_gym_sim.py`, run the current contr
 
 ## Setup
 
-`tools/gym_speed_sweep.py`: the sim's MPPI corridor planner and acados tracker, with f1tenth_gym's single-track model as the plant and 0.15 s steering delay. A rejected solve stops the car until the next accepted one. Config `car_config_kinematic_async_mpc.yaml`, route `levine_real_smooth.csv`, map `levineAmazing`. Seed 0 only; 45 s per run. No rosbags.
+`tools/gym_speed_sweep.py`: the sim's MPPI corridor planner and acados tracker, with f1tenth_gym's single-track model as the plant and 0.15 s steering delay. A rejected solve stops the car until the next accepted one. Config `car_config_kinematic_async_mpc.yaml` (now `car_config.yaml`, same values), route `levine_real_smooth.csv`, map `levineAmazing`. Seed 0 only; 45 s per run. No rosbags.
 
 Changes to the config: top speed and `course_lat_accel_max` set per level; `steering_curvature_gain` 1.0 to match the gym car; `max_lat_accel` raised where a level needs it (cap / `grip_margin`, 0.85), so above a 3.4 cap the planner also assumes more grip than the config's 4.0.
 

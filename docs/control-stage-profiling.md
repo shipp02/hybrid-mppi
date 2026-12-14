@@ -41,9 +41,6 @@ window. Statistics are host wall-clock milliseconds unless labeled native.
 | `host.metrics` | Speed/latency/selection metric publication |
 | `host.stop_publish` | Stop publication after a tracker rejection |
 
-Without a tracker, `gpu.direct_complete` measures the completed fused controller
-and `host.direct_readback_and_publish` measures result handling/publication.
-
 ## Interpretation
 
 - Do not add every reported number: parent stages include their children, and
