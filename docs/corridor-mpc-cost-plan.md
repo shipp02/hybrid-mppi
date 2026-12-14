@@ -108,8 +108,10 @@ Retain unchanged:
 - Discrete calibrated kinematic bicycle dynamics and fixed initial state `x0`.
 - Acceleration, steering, and speed bounds (including out-of-range speed
   recovery in `_load_speed_bounds`).
-- Hard steering slew limit (`con_h_expr` / `con_h_expr_0`) and `_read_controls`
-  bounds/slew rejection.
+- Hard steering slew limit between planned steps (`con_h_expr`, stages
+  `1..H-1`) and `_read_controls` bounds/slew rejection. The first step has no
+  slew constraint against the last sent command; only the steering-rate cost
+  discourages a jump.
 - Soft clearance disks (`CORRIDOR_SLACK`) at stages `1..N`, including terminal
   stage.
 - Existing `_publish_stop` fallback on solver failure or rejected controls.
@@ -152,10 +154,6 @@ jitter exceeding budget.
 Keep the `cfg.DT = 0.05 s`, `H = 40` (`2.0 s`) prediction grid for both MPPI and
 MPC so `build_ocp` and prebuilt solvers stay unchanged:
 
-- **Stage-0 slew timing:** Update stage-0 steering slew dynamically at runtime
-  via `solver.constraints_set(0, 'lh'/'uh', ...)` using `max_steer_rate *
-  dt_cmd` (clamped to `(0, cfg.DT]`), where `dt_cmd` is the bounded elapsed time
-  since `_last_tracker_action`. Stages `1..H-1` retain `cfg.DT`.
 - **Elapsed-time plan indexing:** When an MPPI plan is `dt_plan = t_now -
   plan_stamp` old, shift `(states, controls, centers, radii)` forward by
   `k0 = min(floor(dt_plan / cfg.DT), max_shift)` steps (mirroring
@@ -210,19 +208,18 @@ age-based plan rejection in this first experiment).
    with `_feed_back_smoothed` on/off, and optional `w_terminal_xy` sweep if
    needed).
 4. Add optional background-MPPI thread mode, `k0` time-shift + terminal-hold
-   corridor alignment, `r <= 0` start rejection / tail hold, and runtime stage-0
-   `dt_cmd` slew bounds; verify with matched sync vs. 50 Hz async ablations.
+   corridor alignment, and `r <= 0` start rejection / tail hold; verify with matched sync vs. 50 Hz async ablations.
 
 ## Files and functions to modify
 
 | File | Components | Planned change |
 | --- | --- | --- |
 | `mppi/scripts/controller_config.py` | `MPPIConfig`, `__post_init__` | Add independent MPC corridor weights (`w_v`, `w_da`, `w_ddelta`, optional `w_terminal_xy`) and validation. |
-| `mppi/scripts/acados_tracker.py` | `_load_corridor_weights`, `_load_static_limits`, `solve` | Zero `stage[4:6]` in corridor mode; apply new weights; support optional `dt_cmd` stage-0 slew and `r <= 0` checks; keep `build_ocp` and non-corridor mode intact. |
+| `mppi/scripts/acados_tracker.py` | `_load_corridor_weights`, `_load_static_limits`, `solve` | Zero `stage[4:6]` in corridor mode; apply new weights; support `r <= 0` checks; keep `build_ocp` and non-corridor mode intact. |
 | `mppi/scripts/mppi_node.py` | `_track_and_publish`, `_plan_for_tracker`, `_feed_back_smoothed`, `_publish_metrics` | Optional background MPPI thread with latest-snapshot lock; `k0` time-shift + terminal-hold alignment; separate MPPI/MPC rate and plan-age stats. |
 | `config/car_config.yaml` | acados tracker section | Real-car tuning for decoupled MPC weights and optional async execution flag; keep generic defaults in code. |
 | `mppi/launch/levine_launch.py`, `mppi/launch/spielberg_launch.py` | comments / optional sim flags | Fix stale race-line-tracking description; optional sim ablation settings. |
-| `mppi/test/test_corridor.py`, `test_tracker_runtime_config.py`, `test_config_parameters.py`, `test_stage_profiler.py` | unit & solver tests | Cover weight independence, `a`/`delta` reference invariance, `dt_cmd` stage-0 slew, `k0` shifting / `r <= 0` handling, non-corridor regression, and async snapshot handoff. |
+| `mppi/test/test_corridor.py`, `test_tracker_runtime_config.py`, `test_config_parameters.py`, `test_stage_profiler.py` | unit & solver tests | Cover weight independence, `a`/`delta` reference invariance, `k0` shifting / `r <= 0` handling, non-corridor regression, and async snapshot handoff. |
 
 Tests should use real `acados` solvers where formulation/constraints are checked
 and avoid broad mock solver infrastructure.
@@ -236,8 +233,8 @@ Unit checks:
 - With `w_terminal_xy = 0`, changing MPPI `controls` (`a_mppi`, `delta_mppi`)
   leaves the corridor-mode MPC objective value unchanged for a fixed candidate
   trajectory.
-- Stage-0 smoothing and `dt_cmd` slew reference `_last_tracker_action` and
-  respect hard actuator/slew limits.
+- Stage-0 smoothing references `_last_tracker_action`; actuator limits and the
+  slew limit between planned steps stay hard.
 - Non-corridor `spline`/`nominal` weights and behavior remain unchanged.
 - `k0` shift + terminal hold preserves horizon shapes, rejects `r[0] <= 0`, and
   never invents positive radii for out-of-grid tails.
