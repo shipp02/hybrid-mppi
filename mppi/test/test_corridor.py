@@ -8,7 +8,8 @@ import numpy as np
 
 from test_control_step import controller as c
 import corridor as cr
-from acados_tracker import AcadosTracker, INACTIVE_RADIUS, align_corridor_horizon, clamp_corridor_tail
+from acados_tracker import AcadosTracker, INACTIVE_RADIUS
+from plan_alignment import align_corridor_horizon, clamp_corridor_tail
 
 BEAMS, ANGLE = 819, 2.356
 

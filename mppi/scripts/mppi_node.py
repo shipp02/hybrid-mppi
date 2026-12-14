@@ -1848,7 +1848,7 @@ class MPPI(Node):
             self._publish_stop(now)
             return
 
-        from acados_tracker import align_corridor_horizon
+        from plan_alignment import align_corridor_horizon
         solve_mono = time.monotonic()
         dt_plan = max(0.0, solve_mono - snapshot.plan_mono)
         last_action_mono = getattr(self, '_last_tracker_action_mono', None)

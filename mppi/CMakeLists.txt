@@ -36,6 +36,7 @@ ament_python_install_package(${PROJECT_NAME})
 install(PROGRAMS
   scripts/mppi_node.py
   scripts/acados_tracker.py
+  scripts/plan_alignment.py
   scripts/controller_config.py
   scripts/dynamic_bicycle.py
   scripts/selected_path_publisher.py

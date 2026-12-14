@@ -15,7 +15,8 @@ from PIL import Image
 import yaml
 
 from avoidance_sim import BEAM_ANGLES, ROOT, c, load_config
-from acados_tracker import AcadosTracker, align_corridor_horizon
+from acados_tracker import AcadosTracker
+from plan_alignment import align_corridor_horizon
 
 PERIOD = 0.027
 START = np.array([9.69773, 0.33385, 1.32725, 0.])  # PF pose, 182957 at 47.4 s
