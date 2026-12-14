@@ -60,17 +60,36 @@ def plot(runs, route, path):
     plt.close(fig)
 
 
+def draw_walls(ax, walls):
+    rows, columns = np.nonzero(walls.occupied)
+    ax.plot(walls.origin[0] + (columns+0.5)*walls.res, walls.origin[1] + (rows+0.5)*walls.res,
+            '.', color='0.3', markersize=1)
+
+
+def plot_paths(runs, route, walls, path):
+    """Each run's whole path on the map, with where it ended if it did not survive."""
+    fig, axes = plt.subplots(1, len(runs), figsize=(4.5*len(runs), 9), layout='constrained', squeeze=False)
+    for ax, (name, trace) in zip(axes[0], runs.items()):
+        draw_walls(ax, walls)
+        ax.plot(route[:, 0], route[:, 1], ':', color='0.5', label='route')
+        ax.plot(trace[:, COL['x']], trace[:, COL['y']], linewidth=0.8, label='driven')
+        ax.plot(*trace[-1, [COL['x'], COL['y']]], 'ko', label='end')
+        ax.set(xlim=(route[:, 0].min()-2, route[:, 0].max()+2), ylim=(route[:, 1].min()-2, route[:, 1].max()+2))
+        ax.set_aspect('equal', adjustable='box')
+        ax.set_title(f'{textwrap.fill(name, 40)}\nran {trace[-1, COL["t"]]:.1f} s', fontsize=9)
+    axes[0, 0].legend(fontsize=8)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
 def plot_endings(runs, route, walls, path, seconds=4.):
     """The last seconds of each run: path among the walls, speed and cross-track error."""
     fig, axes = plt.subplots(3, len(runs), figsize=(5*len(runs), 11), layout='constrained', squeeze=False)
-    rows, columns = np.nonzero(walls.occupied)
-    wall_x = walls.origin[0] + (columns+0.5)*walls.res
-    wall_y = walls.origin[1] + (rows+0.5)*walls.res
     for column, (name, trace) in enumerate(runs.items()):
         xy, speed, error = axes[:, column]
         last = trace[trace[:, COL['t']] >= trace[-1, COL['t']]-seconds]
         end = last[-1, [COL['x'], COL['y']]]
-        xy.plot(wall_x, wall_y, '.', color='0.3', markersize=1)
+        draw_walls(xy, walls)
         xy.plot(route[:, 0], route[:, 1], ':', color='0.5', label='route')
         xy.plot(last[:, COL['x']], last[:, COL['y']], label='driven')
         rejected = last[last[:, COL['rejected']] > 0]
@@ -96,10 +115,15 @@ def main():
     parser.add_argument('--seconds', type=float, default=9., help='window covering the first corner')
     parser.add_argument('--output', type=Path, required=True)
     parser.add_argument('--endings', action='store_true', help='plot how each run ended instead')
+    parser.add_argument('--paths', action='store_true', help='plot each whole path on the map instead')
     parser.add_argument('--map', type=Path, default=sim.ROOT.parent/'mppi-lab/levineAmazing.yaml')
     args = parser.parse_args()
     route = np.loadtxt(sim.ROOT/'mppi/waypoints/levine_real_smooth.csv', delimiter=',', skiprows=1)
     traces = {path.stem.replace('_seed-0', ''): np.load(path)['trace'] for path in args.runs}
+    if args.paths:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        plot_paths(traces, route, sim.LaserMap(args.map), args.output)
+        return
     if args.endings:
         args.output.parent.mkdir(parents=True, exist_ok=True)
         plot_endings(traces, route, sim.LaserMap(args.map), args.output)
