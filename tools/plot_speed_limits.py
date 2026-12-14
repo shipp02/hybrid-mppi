@@ -1,5 +1,6 @@
 """Compare gym speed runs on the approach to the first corner: braking, turning and path."""
 import argparse
+import textwrap
 from pathlib import Path
 
 import matplotlib
@@ -59,15 +60,51 @@ def plot(runs, route, path):
     plt.close(fig)
 
 
+def plot_endings(runs, route, walls, path, seconds=4.):
+    """The last seconds of each run: path among the walls, speed and cross-track error."""
+    fig, axes = plt.subplots(3, len(runs), figsize=(5*len(runs), 11), layout='constrained', squeeze=False)
+    rows, columns = np.nonzero(walls.occupied)
+    wall_x = walls.origin[0] + (columns+0.5)*walls.res
+    wall_y = walls.origin[1] + (rows+0.5)*walls.res
+    for column, (name, trace) in enumerate(runs.items()):
+        xy, speed, error = axes[:, column]
+        last = trace[trace[:, COL['t']] >= trace[-1, COL['t']]-seconds]
+        end = last[-1, [COL['x'], COL['y']]]
+        xy.plot(wall_x, wall_y, '.', color='0.3', markersize=1)
+        xy.plot(route[:, 0], route[:, 1], ':', color='0.5', label='route')
+        xy.plot(last[:, COL['x']], last[:, COL['y']], label='driven')
+        rejected = last[last[:, COL['rejected']] > 0]
+        xy.plot(rejected[:, COL['x']], rejected[:, COL['y']], 'rx', label='solve rejected')
+        xy.plot(*end, 'ko', label='end')
+        xy.set(xlim=(end[0]-3, end[0]+3), ylim=(end[1]-3, end[1]+3))
+        xy.set_title(textwrap.fill(name, 45), fontsize=9)
+        xy.set_aspect('equal', adjustable='box')
+        speed.plot(last[:, COL['t']], last[:, COL['speed']], label='speed')
+        speed.plot(last[:, COL['t']], last[:, COL['route_speed']], ':', label='route speed')
+        speed.set(ylabel='m/s')
+        error.plot(last[:, COL['t']], last[:, COL['cte']])
+        error.set(ylabel='cross-track [m]', xlabel='time [s]')
+    for ax in axes[:2, 0]:
+        ax.legend(fontsize=8)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('runs', type=Path, nargs='+', help='.npz traces from gym_speed_sweep.py')
     parser.add_argument('--seconds', type=float, default=9., help='window covering the first corner')
     parser.add_argument('--output', type=Path, required=True)
+    parser.add_argument('--endings', action='store_true', help='plot how each run ended instead')
+    parser.add_argument('--map', type=Path, default=sim.ROOT.parent/'mppi-lab/levineAmazing.yaml')
     args = parser.parse_args()
     route = np.loadtxt(sim.ROOT/'mppi/waypoints/levine_real_smooth.csv', delimiter=',', skiprows=1)
-    runs = {path.stem.replace('_seed-0', ''): approach(np.load(path)['trace'], args.seconds)
-            for path in args.runs}
+    traces = {path.stem.replace('_seed-0', ''): np.load(path)['trace'] for path in args.runs}
+    if args.endings:
+        args.output.parent.mkdir(parents=True, exist_ok=True)
+        plot_endings(traces, route, sim.LaserMap(args.map), args.output)
+        return
+    runs = {name: approach(trace, args.seconds) for name, trace in traces.items()}
     for name, trace in runs.items():
         overspeed, decel = braking_stats(trace)
         print(f'{name}: max speed above route speed {overspeed:.2f} m/s, hardest braking {decel:.2f} m/s^2, '
