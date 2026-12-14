@@ -29,7 +29,7 @@ COG_TO_REAR = 0.17145  # gym's lr: its pose is the center of gravity, ours the P
 GYM_UNDERSTEER = 0.0028  # stock single-track effective-wheelbase growth [m per (m/s)^2]
 STUCK_SECONDS = 3.
 TRACE = ('t', 'x', 'y', 'yaw', 'speed', 'yaw_rate', 'steer_cmd', 'steer_applied', 'speed_setpoint',
-         'route_speed', 'cte', 'rejected', 'planned_speed', 'blocked_step')
+         'route_speed', 'cte', 'rejected', 'planned_speed', 'blocked_step', 'tracker_lat_accel')
 COL = {name: index for index, name in enumerate(TRACE)}
 
 
@@ -127,7 +127,7 @@ def drive(cfg, params, route, laser, args, plant):
         stamp_ns = round(time*1e9)
         predicted = history.predict_at_actuation(pose, stamp_ns, history_cfg)
         snapshot = planner.latest(tick, pose, predicted)
-        rejected, planned_speed, blocked = False, np.nan, np.nan
+        rejected, planned_speed, blocked, tracker_lat_accel = False, np.nan, np.nan, np.nan
         if snapshot is not None:
             states, _, (_, radii) = snapshot[1]
             planned_speed = states[:, 3].min()
@@ -135,6 +135,7 @@ def drive(cfg, params, route, laser, args, plant):
             blocked = zero[0] if zero.size else len(radii)
             try:
                 previous = sim.tracked_command(tracker, snapshot, predicted, previous, planner.course)
+                tracker_lat_accel = np.abs(tracker.planned_lateral_accel()).max()
             except (ValueError, RuntimeError):
                 rejected, previous = True, np.array([0., previous[1]])
         cte, _ = route_errors(route, pose)
@@ -142,7 +143,8 @@ def drive(cfg, params, route, laser, args, plant):
         history.record(stamp_ns, previous[1])
         crashed = plant.advance(time, previous, args.command_dt, rejected)
         rows.append((time, *pose, yaw_rate, previous[1], plant.applied, plant.setpoint,
-                     speed_at[nearest, 3], cte, rejected, planned_speed, blocked))
+                     speed_at[nearest, 3], cte, rejected, planned_speed, blocked,
+                     tracker_lat_accel))
         moved = time if pose[3] > 0.2 else moved
         if crashed:
             return np.array(rows), 'crash'
@@ -186,6 +188,8 @@ def summarize(trace, outcome, route):
         'peak_lat_accel': round(float(np.percentile(np.abs(speed*yaw_rate), 99)), 2),
         'peak_cte_m': round(float(np.abs(trace[:, COL['cte']]).max()), 3),
         'rejected_ticks': int(trace[:, COL['rejected']].sum()),
+        'planned_lat_accel_p50_p99_max': np.round(np.nanpercentile(
+            trace[:, COL['tracker_lat_accel']], [50, 99, 100]), 2).tolist(),
         'end_speed_mps': round(float(speed[-1]), 2),
         'end_x': round(float(trace[-1, COL['x']]), 2),
         'end_y': round(float(trace[-1, COL['y']]), 2),
