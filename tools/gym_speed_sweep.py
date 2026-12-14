@@ -159,6 +159,11 @@ def case_config(base, speed, corner_accel, curvature_gain):
                    STEERING_CURVATURE_GAIN=curvature_gain)
 
 
+def parse_overrides(settings):
+    """['understeer=0.028', ...] as controller config fields."""
+    return {name.upper(): float(value) for name, value in (item.split('=') for item in settings)}
+
+
 def make_plant(cfg, map_path, response, delay, grip):
     """Stock gym, or gym following a fitted response; grip 'gym' adds no limit of its own."""
     limit = None if grip == 'gym' else float(grip)
@@ -195,6 +200,8 @@ def main():
     parser.add_argument('--solver', type=Path, required=True, help='built native solver directory')
     parser.add_argument('--levels', nargs='+', default=['4:1.6', '5:3', '6:4', '7:5', '8:6.5'],
                         help='escalating SPEED:CORNER_ACCEL pairs [m/s : m/s^2]')
+    parser.add_argument('--controller', nargs='+', default=[], metavar='NAME=VALUE',
+                        help='controller config fields to change, e.g. understeer=0.028')
     parser.add_argument('--grips', nargs='+', default=['gym'], help="'gym' or a lateral limit [m/s^2]")
     parser.add_argument('--seeds', type=int, nargs='+', default=[0])
     parser.add_argument('--delay', type=float, default=.15,
@@ -210,6 +217,8 @@ def main():
     args.output.mkdir(parents=True, exist_ok=True)
     response = args.response and YawResponse(**json.loads(args.response.read_text()))
     plant_name = 'fitted' if response else 'gym'
+    overrides = parse_overrides(args.controller)
+    tag = ''.join(f'_{name.lower()}-{value:g}' for name, value in overrides.items())
     rows = []
     for grip in args.grips:
         for level in args.levels:
@@ -219,14 +228,15 @@ def main():
                     config=args.config, map=args.map, speed=speed))
                 cfg = case_config(base, speed, corner,
                                   base.STEERING_CURVATURE_GAIN if response else 1.)
+                cfg = replace(cfg, **overrides)
                 args.seed = seed
                 plant = make_plant(cfg, args.map, response, args.delay, grip)
                 trace, outcome = drive(cfg, params, route, laser, args, plant)
-                name = f'plant-{plant_name}_grip-{grip}_corner-{corner:g}_speed-{speed:g}_seed-{seed}'
+                name = f'plant-{plant_name}_grip-{grip}_corner-{corner:g}_speed-{speed:g}{tag}_seed-{seed}'
                 np.savez_compressed(args.output/f'{name}.npz', trace=trace, columns=TRACE)
                 rows.append({'plant': plant_name, 'grip': grip, 'corner_accel': corner, 'speed_request': speed,
                              'seed': seed, **summarize(trace, outcome, route)})
-                with open(args.output/f'summary_{plant_name}_grip-{"-".join(args.grips)}.csv', 'w', newline='') as out:
+                with open(args.output/f'summary_{plant_name}_grip-{"-".join(args.grips)}{tag}.csv', 'w', newline='') as out:
                     writer = csv.DictWriter(out, fieldnames=rows[0])
                     writer.writeheader()
                     writer.writerows(rows)
