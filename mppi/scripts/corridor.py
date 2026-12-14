@@ -1,4 +1,4 @@
-"""Clearance-based corridor around MPPI and optional spline projection helpers.
+"""Clearance-based corridor around the MPPI plan.
 
 Hybrid MPPI-MPC, inspired by Kim et al. (arXiv 2208.02439): MPPI gives a
 coarse plan, and balls B_r(c) around it softly constrain the acados smoothing MPC.

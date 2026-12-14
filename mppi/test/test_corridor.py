@@ -393,12 +393,6 @@ class NodeCorridorTest(unittest.TestCase):
                       'host.feedback_upload', 'host.drive_publish', 'host.path_debug'):
             self.assertIn(stage, stages)
 
-    def test_other_modes_leave_mppi_mean_alone(self):
-        node = self.make_node('spline')
-        node._track_and_publish(self.observation(), None)
-        self.assertIsNone(node.tracker.solve.call_args.args[5])
-        np.testing.assert_allclose(node.control_state.U, 0.)
-
     def test_failed_solve_stops(self):
         node = self.make_node()
         node.tracker.solve.side_effect = RuntimeError('solve failed')

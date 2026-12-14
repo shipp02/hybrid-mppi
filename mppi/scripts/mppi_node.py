@@ -1297,17 +1297,16 @@ class MPPI(Node):
         self._steering_history = SentSteeringHistory(
             self.config.steering_delay_steps, self.config.DT, self.config.STEERING_DELAY_S)
 
-        # MPC target: 'spline' tracks the sampled reference, 'nominal' the MPPI plan
-        self.declare_parameter('tracker_reference', 'spline')
-        self.tracker_reference = self.get_parameter('tracker_reference').value
         # corridor: smooth controls inside MPPI balls while preserving MPPI speed;
         # no race-line XY/yaw tracking. Smoothed controls seed the next MPPI step.
-        if self.tracker_reference not in ('spline', 'nominal', 'corridor'):
-            raise ValueError('tracker_reference must be spline, nominal or corridor')
+        self.declare_parameter('tracker_reference', 'corridor')
+        self.tracker_reference = self.get_parameter('tracker_reference').value
+        if self.tracker_reference != 'corridor':
+            raise ValueError('tracker_reference must be corridor')
         self.declare_parameter('profile_control_stages', False)
         self.profiler = StageProfiler(self.get_parameter('profile_control_stages').value)
         if (self.config.STEERING_DELAY_S and self.get_parameter('tracker').value != 'none'
-                and not (self.config.CORRIDOR_ASYNC and self.tracker_reference == 'corridor')):
+                and not self.config.CORRIDOR_ASYNC):
             raise ValueError('tracker steering_delay_s requires async corridor MPC')
         self.tracker = self._create_tracker()
         if self._is_async_corridor():
@@ -1378,7 +1377,7 @@ class MPPI(Node):
             inflation_radius=inflation,
             distance_cap=inflation + max(
                 float(self.get_parameter('clearance_range').value),
-                self.config.CORRIDOR_R_MAX if self.tracker_reference == 'corridor' else 0.0),
+                self.config.CORRIDOR_R_MAX),
         )
         for name in ('width', 'height', 'resolution', 'min_hit_range',
                      'decay', 'hit_inc', 'occ_threshold'):
@@ -1758,13 +1757,12 @@ class MPPI(Node):
         with self.profiler.measure('host.plan_readback'):
             states, controls, reference, corridor = jax.device_get(
                 (nominal, result.state.U, result.reference, corridor))
-        target = None if self.tracker_reference == 'nominal' else reference
         with self.profiler.measure('host.corridor_debug'):
             self._publish_corridor(corridor, now)
         try:
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
-                    planning.x0, states, controls, self._last_tracker_action, target, corridor)
+                    planning.x0, states, controls, self._last_tracker_action, reference, corridor)
             self._log_tracker_slew()
         except (RuntimeError, ValueError) as exc:
             self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
@@ -1784,19 +1782,13 @@ class MPPI(Node):
         return result
 
     def _plan_for_tracker(self, planning, scan_pose):
-        """One compiled dispatch: MPPI, plus the corridor in corridor mode."""
+        """One compiled dispatch: MPPI plan and its clearance corridor."""
         cfg = replace(self.config, STEERING_DELAY_S=0.) if self._is_async_corridor() else self.config
         reference = build_reference(planning.x0, self.course, cfg)
-        if self.tracker_reference == 'corridor':
-            return corridor_control_step(
-                self.control_state, planning, reference, self.grid, cfg,
-                np.asarray(scan_pose, dtype=np.float32),
-                export_top_paths=self.publish_top_paths_enabled)
-        result, nominal = tracking_control_step(
-            self.control_state, planning, reference, self.grid, self.config,
-            export_top_paths=self.publish_top_paths_enabled,
-            scan_pose=np.asarray(scan_pose, dtype=np.float32))
-        return result, nominal, None
+        return corridor_control_step(
+            self.control_state, planning, reference, self.grid, cfg,
+            np.asarray(scan_pose, dtype=np.float32),
+            export_top_paths=self.publish_top_paths_enabled)
 
     def _feed_back_smoothed(self, tracked, corridor):
         """Corridor mode (paper Alg. 1): the smoothed sequence is the next MPPI mean."""

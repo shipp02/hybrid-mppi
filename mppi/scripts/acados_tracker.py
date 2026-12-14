@@ -213,18 +213,18 @@ def _simulate_wheel_steer(initial_steer, commands, servo_rate, dt):
     return wheel
 
 
-def prepare_reference(x0, states, controls, previous_control, cfg, reference=None,
+def prepare_reference(x0, states, controls, previous_control, cfg, reference,
                       *, use_lever=False, servo_rate=0.0, wheel_steer=None):
     """Validate MPPI payload; return iterate and tracking targets with aligned yaw.
 
-    The MPPI nominal seeds the RTI iterate. Targets are the sampled reference
-    reference when given, otherwise the nominal itself.
+    The MPPI nominal seeds the RTI iterate. Targets are the reference (MPPI nominal
+    in corridor mode), with yaw aligned to the measured state.
     """
     x0 = np.asarray(x0, dtype=float)
     states = np.array(states, dtype=float, copy=True)
     controls = np.asarray(controls, dtype=float)
     previous_control = np.asarray(previous_control, dtype=float)
-    targets = states.copy() if reference is None else np.array(reference, dtype=float)
+    targets = np.array(reference, dtype=float)
     if (x0.shape != (4,) or states.shape != (cfg.H + 1, 4)
             or targets.shape != (cfg.H + 1, 4)
             or controls.shape != (cfg.H, 2) or previous_control.shape != (2,)):
@@ -674,7 +674,7 @@ class AcadosTracker:
                 f'max_steer_rate={self.max_steer_rate:.6f} rad/s, soft={soft}, '
                 f'sl={slack["sl"]}, su={slack["su"]}')
 
-    def solve(self, x0, states, controls, previous_control, reference=None, corridor=None,
+    def solve(self, x0, states, controls, previous_control, reference, corridor=None,
               dt_cmd=None, wheel_steer=None):
         """RTI from the MPPI warm start. corridor = (centers (H+1, 2), radii (H+1,)) or None.
 

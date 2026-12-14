@@ -71,6 +71,7 @@ class TrackerStageProfilerTest(unittest.TestCase):
 
     def solve(self, tracker, corridor=True):
         return tracker.solve(np.zeros(4), np.zeros((3, 4)), np.zeros((2, 2)), np.zeros(2),
+                             np.zeros((3, 4)),
                              corridor=(np.zeros((3, 2)), np.ones(3)) if corridor else None)
 
     def test_native_stats_sum_all_iterations_not_only_last(self):
