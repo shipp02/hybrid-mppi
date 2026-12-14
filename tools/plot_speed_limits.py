@@ -1,0 +1,81 @@
+"""Compare gym speed runs on the approach to the first corner: braking, turning and path."""
+import argparse
+from pathlib import Path
+
+import matplotlib
+matplotlib.use('Agg')
+import matplotlib.pyplot as plt
+import numpy as np
+
+import sim_kinematic_corridor as sim
+from gym_speed_sweep import COL
+
+WHEELBASE = 0.33
+
+
+def turn_ratio(trace):
+    """Measured yaw rate over what the applied steering would give without tire slip."""
+    speed, steer = trace[:, COL['speed']], trace[:, COL['steer_applied']]
+    expected = speed*np.tan(steer)/WHEELBASE
+    turning = (np.abs(expected) > 0.5) & (speed > 1.)
+    return np.where(turning, trace[:, COL['yaw_rate']]/np.where(turning, expected, 1.), np.nan)
+
+
+def approach(trace, seconds):
+    """The ticks before the first corner is behind the car or the run has ended."""
+    return trace[trace[:, COL['t']] <= seconds]
+
+
+def braking_stats(trace):
+    """How far above the route speed the car got, and the hardest sustained braking."""
+    speed, limit = trace[:, COL['speed']], trace[:, COL['route_speed']]
+    decel = -(speed[8:]-speed[:-8]) / (8*sim.PERIOD)
+    return float(np.max(speed-limit)), float(decel.max())
+
+
+def plot(runs, route, path):
+    fig, axes = plt.subplots(4, len(runs), figsize=(5*len(runs), 13), layout='constrained', squeeze=False)
+    for column, (name, trace) in enumerate(runs.items()):
+        xy, speed, steer, ratio = axes[:, column]
+        t = trace[:, COL['t']]
+        xy.plot(route[:, 0], route[:, 1], ':', color='0.5', label='route')
+        xy.plot(trace[:, COL['x']], trace[:, COL['y']], label='driven')
+        rejected = trace[trace[:, COL['rejected']] > 0]
+        xy.plot(rejected[:, COL['x']], rejected[:, COL['y']], 'rx', label='solve rejected')
+        xy.set(xlim=(7, 16), ylim=(17, 26), title=name)
+        xy.set_aspect('equal', adjustable='box')
+        speed.plot(t, trace[:, COL['route_speed']], ':', label='route speed at car')
+        speed.plot(t, trace[:, COL['speed_setpoint']], label='speed setpoint')
+        speed.plot(t, trace[:, COL['speed']], label='actual speed')
+        speed.set(ylabel='m/s')
+        steer.plot(t, trace[:, COL['steer_cmd']], label='steer command')
+        steer.plot(t, trace[:, COL['steer_applied']], label='steer applied')
+        steer.set(ylabel='rad')
+        ratio.plot(t, turn_ratio(trace))
+        ratio.set(ylim=(0, 1.3), ylabel='turn ratio', xlabel='time [s]')
+    for ax in axes[:3, 0]:
+        ax.legend(fontsize=8)
+    fig.savefig(path, dpi=110)
+    plt.close(fig)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('runs', type=Path, nargs='+', help='.npz traces from gym_speed_sweep.py')
+    parser.add_argument('--seconds', type=float, default=9., help='window covering the first corner')
+    parser.add_argument('--output', type=Path, required=True)
+    args = parser.parse_args()
+    route = np.loadtxt(sim.ROOT/'mppi/waypoints/levine_real_smooth.csv', delimiter=',', skiprows=1)
+    runs = {path.stem.replace('_seed-0', ''): approach(np.load(path)['trace'], args.seconds)
+            for path in args.runs}
+    for name, trace in runs.items():
+        overspeed, decel = braking_stats(trace)
+        print(f'{name}: max speed above route speed {overspeed:.2f} m/s, hardest braking {decel:.2f} m/s^2, '
+              f'lowest turn ratio {np.nanmin(turn_ratio(trace)):.2f}, '
+              f'peak |steer| {np.abs(trace[:, COL["steer_cmd"]]).max():.2f} rad')
+    args.output.parent.mkdir(parents=True, exist_ok=True)
+    plot(runs, route, args.output)
+
+
+if __name__ == '__main__':
+    main()
