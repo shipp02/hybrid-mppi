@@ -6,7 +6,7 @@ import numpy as np
 from stage_profiler import StageProfiler
 
 
-def _bicycle_step(ca, x, u, cfg, parameters=None, servo_rate=None):
+def _bicycle_step(ca, x, u, cfg, parameters=None):
     """Match MPPI's calibrated, bounded-acceleration kinematic integration.
 
     Acceleration is limited once at the step's initial speed, before Euler/RK4.
@@ -26,16 +26,10 @@ def _bicycle_step(ca, x, u, cfg, parameters=None, servo_rate=None):
     accel = ca.fmin(ca.fmax(accel, lower), upper)
 
     def flow(state):
-        steer = state[4] if servo_rate is not None else u[1]
-        base = ca.vertcat(state[3] * ca.cos(state[2]),
+        return ca.vertcat(state[3] * ca.cos(state[2]),
                           state[3] * ca.sin(state[2]),
-                          state[3] * ca.tan(steer + steering_offset)
+                          state[3] * ca.tan(u[1] + steering_offset)
                           * curvature_gain / wheelbase, accel)
-        if servo_rate is None:
-            return base
-        # Smooth approximation to clip(u[1] - steer, -rate*dt, rate*dt)/dt for Gauss-Newton RTI.
-        wheel_dot = servo_rate * ca.tanh((u[1] - state[4]) / 0.05)
-        return ca.vertcat(base, wheel_dot)
 
     k1 = flow(x)
     if cfg.INTEGRATOR == 'euler':
@@ -64,71 +58,25 @@ def dynamics_parameters(cfg):
                      cfg.MIN_ACCEL, cfg.MAX_ACCEL, cfg.WB])
 
 
-def _path_normals(states):
-    """Unit left normals [-sin(yaw), cos(yaw)] along a trajectory."""
-    yaw = np.asarray(states[:, 2], dtype=float)
-    return np.column_stack((-np.sin(yaw), np.cos(yaw)))
-
-
-def build_ocp(cfg, max_steer_rate, export_directory, *,
-              corridor_formulation='ball',
-              use_lever=False, servo_rate=0.0):
+def build_ocp(cfg, max_steer_rate, export_directory):
     """Generate discrete nonlinear OCP; acados differentiates it online for RTI."""
     import casadi as ca
     from acados_template import AcadosModel, AcadosOcp
 
-    if corridor_formulation not in ('ball', 'lateral_cost', 'halfspace'):
-        raise ValueError(f'Unknown corridor_formulation: {corridor_formulation}')
-    use_normals = corridor_formulation in ('lateral_cost', 'halfspace')
-    use_servo = servo_rate > 0.0
-    if use_normals and (use_lever or use_servo):
-        raise ValueError('use_lever/servo_rate currently require corridor_formulation="ball"')
-
     model = AcadosModel()
     model.name = 'mppi_bicycle_tracker'
-    # x = [x, y, yaw, v, prev_a, prev_cmd (, wheel_steer if use_servo)]
-    nx = 7 if use_servo else 6
-    np_extra = int(use_lever) + int(use_servo) + (2 if use_normals else 0)
-    model.x = ca.SX.sym('x', nx)
+    model.x = ca.SX.sym('x', 6)  # [x, y, yaw, v, prev_a, prev_cmd]
     model.u = ca.SX.sym('u', 2)
-    model.p = ca.SX.sym('p', 10 + np_extra)
+    model.p = ca.SX.sym('p', 10)  # [cx, cy, radius, dynamics_parameters]
+    model.disc_dyn_expr = ca.vertcat(
+        _bicycle_step(ca, model.x[:4], model.u, cfg, model.p[3:10]), model.u)
 
-    dyn_p = model.p[3:10]
-    p_idx = 10
-    lever_p = model.p[p_idx] if use_lever else 0.0
-    if use_lever:
-        p_idx += 1
-    servo_p = model.p[p_idx] if use_servo else None
-    if use_servo:
-        p_idx += 1
-
-    if use_servo:
-        step_5 = _bicycle_step(
-            ca, ca.vertcat(model.x[:4], model.x[6]), model.u, cfg, dyn_p, servo_rate=servo_p)
-        model.disc_dyn_expr = ca.vertcat(step_5[:4], model.u, step_5[4])
-    else:
-        model.disc_dyn_expr = ca.vertcat(
-            _bicycle_step(ca, model.x[:4], model.u, cfg, dyn_p), model.u)
-
-    pose_xy = (
-        model.x[:2] + lever_p * ca.vertcat(ca.cos(model.x[2]), ca.sin(model.x[2]))
-        if use_lever else model.x[:2]
-    )
-    offset = pose_xy - model.p[:2]
-    if use_normals:
-        normal = model.p[p_idx:p_idx + 2]
-        tangent = ca.vertcat(normal[1], -normal[0])
-        # Track frame error [along_path, cross_track] so cross-track can be weighted alone.
-        pos_error = ca.vertcat(ca.dot(tangent, offset), ca.dot(normal, offset))
-    else:
-        pos_error = offset
+    offset = model.x[:2] - model.p[:2]
     ball = ca.sumsqr(offset) - model.p[2] ** 2
-    corridor_con = pos_error[1] if corridor_formulation == 'halfspace' else ball
-    model.cost_y_expr = ca.vertcat(
-        pose_xy, model.x[2:4], model.u, model.u - model.x[4:6], pos_error)
-    model.cost_y_expr_e = ca.vertcat(pose_xy, model.x[2:4], pos_error)
-    model.con_h_expr = ca.vertcat(model.u[1] - model.x[5], corridor_con)
-    model.con_h_expr_e = corridor_con
+    model.cost_y_expr = ca.vertcat(model.x[:4], model.u, model.u - model.x[4:6], offset)
+    model.cost_y_expr_e = ca.vertcat(model.x[:4], offset)
+    model.con_h_expr = ca.vertcat(model.u[1] - model.x[5], ball)
+    model.con_h_expr_e = ball
 
     ocp = AcadosOcp()
     ocp.model = model
@@ -146,15 +94,8 @@ def build_ocp(cfg, max_steer_rate, export_directory, *,
     ocp.cost.W_e = np.diag(TERMINAL_WEIGHTS)
     ocp.cost.yref = np.zeros(len(STAGE_WEIGHTS))
     ocp.cost.yref_e = np.zeros(len(TERMINAL_WEIGHTS))
-    extra_p = []
-    if use_lever:
-        extra_p.append(float(cfg.POSE_FORWARD_OFFSET))
-    if use_servo:
-        extra_p.append(float(servo_rate))
-    if use_normals:
-        extra_p.extend([0.0, 1.0])
-    ocp.parameter_values = np.r_[0.0, 0.0, INACTIVE_RADIUS, dynamics_parameters(cfg), extra_p]
-    ocp.constraints.x0 = np.zeros(nx)
+    ocp.parameter_values = np.r_[0.0, 0.0, INACTIVE_RADIUS, dynamics_parameters(cfg)]
+    ocp.constraints.x0 = np.zeros(6)
     ocp.constraints.idxbu = np.array([0, 1])
     ocp.constraints.lbu = np.array([cfg.MIN_ACCEL, cfg.MIN_STEER])
     ocp.constraints.ubu = np.array([cfg.MAX_ACCEL, cfg.MAX_STEER])
@@ -165,14 +106,10 @@ def build_ocp(cfg, max_steer_rate, export_directory, *,
     ocp.constraints.lbx_e = np.array([cfg.MIN_SPEED])
     ocp.constraints.ubx_e = np.array([cfg.MAX_SPEED])
     slew = max_steer_rate * cfg.DT
-    if corridor_formulation == 'halfspace':
-        c_lo, c_hi = -INACTIVE_RADIUS, INACTIVE_RADIUS
-    else:
-        c_lo, c_hi = CORRIDOR_LOWER, 0.0
-    ocp.constraints.lh = np.array([-slew, c_lo])
-    ocp.constraints.uh = np.array([slew, c_hi])
-    ocp.constraints.lh_e = np.array([c_lo])
-    ocp.constraints.uh_e = np.array([c_hi])
+    ocp.constraints.lh = np.array([-slew, CORRIDOR_LOWER])
+    ocp.constraints.uh = np.array([slew, 0.0])
+    ocp.constraints.lh_e = np.array([CORRIDOR_LOWER])
+    ocp.constraints.uh_e = np.array([0.0])
     # Soft corridor: a hard ball can make the real-time QP infeasible
     l1, l2 = CORRIDOR_SLACK
     ocp.constraints.idxsh = np.array([1])
@@ -192,17 +129,7 @@ def _align_yaw(states, yaw0):
     return states
 
 
-def _simulate_wheel_steer(initial_steer, commands, servo_rate, dt):
-    """Roll out rate-limited wheel steering for warm-start initialization."""
-    wheel = np.empty(len(commands) + 1, dtype=float)
-    wheel[0] = float(initial_steer)
-    for k, cmd in enumerate(commands):
-        wheel[k + 1] = wheel[k] + np.clip(float(cmd) - wheel[k], -servo_rate * dt, servo_rate * dt)
-    return wheel
-
-
-def prepare_reference(x0, states, controls, previous_control, cfg, reference,
-                      *, use_lever=False, servo_rate=0.0, wheel_steer=None):
+def prepare_reference(x0, states, controls, previous_control, cfg, reference):
     """Validate MPPI payload; return iterate and tracking targets with aligned yaw.
 
     The MPPI nominal seeds the RTI iterate. Targets are the reference (MPPI nominal
@@ -222,21 +149,8 @@ def prepare_reference(x0, states, controls, previous_control, cfg, reference,
         raise ValueError('Non-finite tracker input')
     states = _align_yaw(states, x0[2])
     targets = _align_yaw(targets, x0[2])
-    if use_lever and cfg.POSE_FORWARD_OFFSET != 0.0:
-        lever = float(cfg.POSE_FORWARD_OFFSET)
-        x0 = x0.copy()
-        x0[:2] -= lever * np.array([np.cos(x0[2]), np.sin(x0[2])])
-        states[:, 0] -= lever * np.cos(states[:, 2])
-        states[:, 1] -= lever * np.sin(states[:, 2])
-    u_seq = np.vstack((previous_control, controls))
-    if servo_rate > 0.0:
-        w0 = float(previous_control[1] if wheel_steer is None else wheel_steer)
-        w_seq = _simulate_wheel_steer(w0, controls[:, 1], servo_rate, cfg.DT)
-        augmented = np.column_stack((states, u_seq, w_seq))
-        initial = np.r_[x0, previous_control, w0]
-    else:
-        augmented = np.column_stack((states, u_seq))
-        initial = np.concatenate((x0, previous_control))
+    augmented = np.column_stack((states, np.vstack((previous_control, controls))))
+    initial = np.concatenate((x0, previous_control))
     augmented[0] = initial
     return initial, augmented, controls, targets
 
@@ -372,8 +286,7 @@ class AcadosTracker:
     profiler = StageProfiler()  # disabled unless the host attaches its profiler
 
     def __init__(self, cfg, *, max_steer_rate=np.pi, export_directory=None,
-                 generate=True, corridor_formulation='ball',
-                 use_lever=False, servo_rate=0.0):
+                 generate=True):
         try:
             from acados_template import AcadosOcpSolver
         except ImportError as exc:
@@ -384,19 +297,11 @@ class AcadosTracker:
             raise ValueError('Tracker horizon, timestep and steering rate must be positive')
         self.cfg = cfg
         self.max_steer_rate = max_steer_rate
-        self._corridor_formulation = corridor_formulation
-        self._use_lever = use_lever
-        self._servo_rate = float(servo_rate)
         default_directory = Path(__file__).resolve().parents[3] / 'acados_generated' / 'tracker'
         directory = Path(export_directory or default_directory).expanduser()
         directory.mkdir(parents=True, exist_ok=True)
         if generate:
-            ocp = build_ocp(
-                cfg, max_steer_rate, directory,
-                corridor_formulation=corridor_formulation,
-                use_lever=use_lever,
-                servo_rate=self._servo_rate,
-            )
+            ocp = build_ocp(cfg, max_steer_rate, directory)
             self.solver = AcadosOcpSolver(ocp, json_file=str(directory / 'acados_ocp.json'))
         else:
             ocp = self._load_formulation(directory)
@@ -413,38 +318,11 @@ class AcadosTracker:
         from acados_template import AcadosOcp
 
         ocp = AcadosOcp.from_json(str(directory / 'acados_ocp.json'))
-        nx = ocp.model.x.numel()
-        np_count = ocp.model.p.numel()
-        has_servo = nx == 7
-        if not has_servo and nx != 6:
-            raise ValueError('Prebuilt solver state dimension is unsupported')
-        if not has_servo and np_count == 10:
-            self._corridor_formulation, self._use_lever = 'ball', False
-        elif not has_servo and np_count == 11:
-            self._corridor_formulation, self._use_lever = 'ball', True
-        elif not has_servo and np_count == 12:
-            self._use_lever = False
-            self._corridor_formulation = (
-                'halfspace' if np.isclose(ocp.constraints.lh_e[0], -INACTIVE_RADIUS)
-                else 'lateral_cost'
-            )
-        elif has_servo and np_count in (11, 12):
-            self._corridor_formulation = 'ball'
-            self._use_lever = np_count == 12
-        else:
-            raise ValueError('Prebuilt solver parameter dimension is unsupported')
-        if has_servo and self._servo_rate <= 0.0:
-            self._servo_rate = float(ocp.parameter_values[-1])
-        expected = build_ocp(
-            self.cfg, self.max_steer_rate, directory,
-            corridor_formulation=self._corridor_formulation,
-            use_lever=self._use_lever,
-            servo_rate=self._servo_rate if has_servo else 0.0,
-        )
+        expected = build_ocp(self.cfg, self.max_steer_rate, directory)
         if (ocp.solver_options.N_horizon != self.cfg.H
                 or not np.isclose(ocp.solver_options.tf, self.cfg.H * self.cfg.DT)
-                or ocp.model.x.numel() != expected.model.x.numel() or ocp.model.u.numel() != 2
-                or ocp.model.p.numel() != expected.model.p.numel()):
+                or ocp.model.x.numel() != 6 or ocp.model.u.numel() != 2
+                or ocp.model.p.numel() != 10):
             raise ValueError('Prebuilt solver horizon, timestep or dimensions do not match')
         # Compare discrete dynamics at turns and speed saturation boundaries.
         import casadi as ca
@@ -458,7 +336,7 @@ class AcadosTracker:
                   (0.2, self.cfg.MAX_SPEED, 0.1, self.cfg.MAX_ACCEL),
                   (-0.2, self.cfg.MIN_SPEED, -0.1, self.cfg.MIN_ACCEL))
         for yaw, speed, steer, accel in probes:
-            state = [0., 0., yaw, speed, 0., 0., 0.] if has_servo else [0., 0., yaw, speed, 0., 0.]
+            state = [0., 0., yaw, speed, 0., 0.]
             control = [accel, steer]
             if not np.allclose(loaded_step(state, control, expected.parameter_values),
                                expected_step(state, control, expected.parameter_values),
@@ -491,9 +369,7 @@ class AcadosTracker:
         lower_u = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
         upper_u = np.array([self.cfg.MAX_ACCEL, self.cfg.MAX_STEER])
         slew = self.max_steer_rate * self.cfg.DT
-        c_lo = -INACTIVE_RADIUS if getattr(self, '_corridor_formulation', 'ball') == 'halfspace' else CORRIDOR_LOWER
-        c_hi = INACTIVE_RADIUS if getattr(self, '_corridor_formulation', 'ball') == 'halfspace' else 0.
-        lower_h, upper_h = np.array([-slew, c_lo]), np.array([slew, c_hi])
+        lower_h, upper_h = np.array([-slew, CORRIDOR_LOWER]), np.array([slew, 0.])
         for stage in range(self.cfg.H):
             self.solver.constraints_set(stage, 'lbu', lower_u)
             self.solver.constraints_set(stage, 'ubu', upper_u)
@@ -524,9 +400,6 @@ class AcadosTracker:
         self._load_corridor_weights(corridor is not None)
 
     def _load_ball_parameters(self, corridor, nominal):
-        formulation = getattr(self, '_corridor_formulation', 'ball')
-        use_lever = getattr(self, '_use_lever', False)
-        servo_rate = getattr(self, '_servo_rate', 0.0)
         if corridor is None:
             balls = np.column_stack((nominal[:, :2], np.full(self.cfg.H + 1, INACTIVE_RADIUS)))
         else:
@@ -538,40 +411,16 @@ class AcadosTracker:
             if np.any(radii <= 0.0):
                 raise ValueError('Invalid corridor: radii must be positive')
             balls = np.column_stack((centers, radii))
-        use_normals = formulation in ('lateral_cost', 'halfspace')
-        np_total = 10 + int(use_lever) + int(servo_rate > 0.0) + (2 if use_normals else 0)
-        parameters = np.empty((self.cfg.H + 1, np_total))
+        parameters = np.empty((self.cfg.H + 1, 10))
         parameters[:, :3] = balls
-        parameters[:, 3:10] = dynamics_parameters(self.cfg)
-        col = 10
-        if use_lever:
-            parameters[:, col] = float(self.cfg.POSE_FORWARD_OFFSET)
-            col += 1
-        if servo_rate > 0.0:
-            parameters[:, col] = float(servo_rate)
-            col += 1
-        if use_normals:
-            parameters[:, col:col + 2] = _path_normals(nominal)
+        parameters[:, 3:] = dynamics_parameters(self.cfg)
         self.solver.set_flat('p', parameters.ravel())
-        if formulation == 'halfspace':
-            slew = self.max_steer_rate * self.cfg.DT
-            for stage in range(1, self.cfg.H):
-                r = balls[stage, 2]
-                self.solver.constraints_set(stage, 'lh', np.array([-slew, -r]))
-                self.solver.constraints_set(stage, 'uh', np.array([slew, r]))
-            r_e = balls[self.cfg.H, 2]
-            self.solver.constraints_set(self.cfg.H, 'lh', np.array([-r_e]))
-            self.solver.constraints_set(self.cfg.H, 'uh', np.array([r_e]))
 
     def _load_corridor_weights(self, active):
         if self._corridor_weights_active == active:
             return
         self._corridor_weights_active = None
-        formulation = getattr(self, '_corridor_formulation', 'ball')
-        lon_weight = self.cfg.CORRIDOR_Q if active else 0.0
-        lat_weight = (max(self.cfg.CORRIDOR_Q, self.cfg.CORRIDOR_LATERAL_Q)
-                      if active and formulation in ('lateral_cost', 'halfspace')
-                      else lon_weight)
+        offset_weight = self.cfg.CORRIDOR_Q if active else 0.0
         stage = np.array(STAGE_WEIGHTS[:-2])
         terminal = np.array(TERMINAL_WEIGHTS[:-2])
         if active:
@@ -587,8 +436,8 @@ class AcadosTracker:
             terminal[0:2] = self.cfg.CORRIDOR_TERMINAL_XY_WEIGHT
             terminal[2] = self.cfg.CORRIDOR_YAW_WEIGHT
             terminal[3] = self.cfg.CORRIDOR_SPEED_WEIGHT
-        stage_w = np.diag(np.r_[stage, lon_weight, lat_weight])
-        terminal_w = np.diag(np.r_[terminal, lon_weight, lat_weight])
+        stage_w = np.diag(np.r_[stage, offset_weight, offset_weight])
+        terminal_w = np.diag(np.r_[terminal, offset_weight, offset_weight])
         for stage_index in range(self.cfg.H):
             self.solver.cost_set(stage_index, 'W', stage_w)
         self.solver.cost_set(self.cfg.H, 'W', terminal_w)
@@ -617,8 +466,7 @@ class AcadosTracker:
                 f'previous_steer={previous:.6f} rad, steer={steering:.6f} rad, '
                 f'allowed_delta={allowed:.6f} rad')
 
-    def solve(self, x0, states, controls, previous_control, reference, corridor=None,
-              wheel_steer=None):
+    def solve(self, x0, states, controls, previous_control, reference, corridor=None):
         """RTI from the MPPI warm start. corridor = (centers (H+1, 2), radii (H+1,)) or None.
 
         With a corridor, CORRIDOR_SQP_ITERS iterations: the first linearizes the
@@ -628,11 +476,7 @@ class AcadosTracker:
             corridor, _ = clamp_corridor_tail(corridor)
         with self.profiler.measure('mpc.prepare_reference'):
             initial, nominal, controls, targets = prepare_reference(
-                x0, states, controls, previous_control, self.cfg, reference,
-                use_lever=getattr(self, '_use_lever', False),
-                servo_rate=getattr(self, '_servo_rate', 0.0),
-                wheel_steer=wheel_steer,
-            )
+                x0, states, controls, previous_control, self.cfg, reference)
         with self.profiler.measure('mpc.load_reference_and_limits'):
             self._load_reference(initial, nominal, controls, targets)
         with self.profiler.measure('mpc.load_corridor_parameters_weights'):

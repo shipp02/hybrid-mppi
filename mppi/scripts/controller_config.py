@@ -45,7 +45,6 @@ class MPPIConfig:
     CORRIDOR_Q: float = 0.0  # optional MPC position regularizer toward ball centers
     CORRIDOR_YAW_WEIGHT: float = 0.0  # optional MPC yaw regularizer inside corridor
     CORRIDOR_STEER_WEIGHT: float = 0.0  # optional MPC steering regularizer inside corridor
-    CORRIDOR_LATERAL_Q: float = 0.0  # optional cross-track-only ball regularizer (no longitudinal drag)
     # solver iterations per tick: the ball constraint has zero gradient at its center,
     # where the MPPI warm start puts the first linearization
     CORRIDOR_SQP_ITERS: int = 3
@@ -123,7 +122,7 @@ class MPPIConfig:
         if self.CORRIDOR_R_MAX <= 0 or self.CORRIDOR_SQP_ITERS < 1 or self.DELAY_COMPENSATION < 0:
             raise ValueError('corridor r_max and solver iterations must be positive, delay >= 0')
         nonnegative = (
-            'CORRIDOR_Q', 'CORRIDOR_YAW_WEIGHT', 'CORRIDOR_STEER_WEIGHT', 'CORRIDOR_LATERAL_Q',
+            'CORRIDOR_Q', 'CORRIDOR_YAW_WEIGHT', 'CORRIDOR_STEER_WEIGHT',
             'CORRIDOR_SPEED_WEIGHT', 'CORRIDOR_ACCEL_RATE_WEIGHT',
             'CORRIDOR_STEER_RATE_WEIGHT', 'CORRIDOR_TERMINAL_XY_WEIGHT',
         )
