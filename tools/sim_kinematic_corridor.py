@@ -180,8 +180,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
     predictor = CommandPredictor(cfg, args.predict_delay)
     history = c.SentSteeringHistory(history_cfg.steering_delay_steps, cfg.DT, history_delay or 0.)
     previous, logs = np.zeros(2), []
-    # On car dt_cmd measures solve-start minus previous publish, not start-to-start.
-    dt_cmd = PERIOD-0.014
+    dt_cmd = PERIOD  # as on the car: solve start to solve start
     for tick in range(int(args.seconds/PERIOD)):
         pose = plant.observe()
         stamp_ns = round(tick*PERIOD*1e9)
