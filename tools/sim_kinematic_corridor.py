@@ -120,7 +120,7 @@ class RouteTracker(AcadosTracker):
                 self.solver.cost_set(stage, 'W', weights)
 
 
-def tracked_command(tracker, snapshot, tick, predicted, previous, dt_cmd, course):
+def tracked_command(tracker, snapshot, tick, predicted, previous, course):
     origin, plan = snapshot
     states, controls, corridor, _, _ = align_corridor_horizon(*plan, (tick-origin)*PERIOD, tracker.cfg)
     reference = None
@@ -128,7 +128,7 @@ def tracked_command(tracker, snapshot, tick, predicted, previous, dt_cmd, course
         reference = c.build_reference(predicted, course, tracker.cfg).copy()
         reference[:, 3] = states[:, 3]  # preserve MPPI speed targets
     return tracker.solve(predicted, states, controls, previous, reference=reference,
-                         corridor=corridor, dt_cmd=dt_cmd)[0]
+                         corridor=corridor)[0]
 
 
 def tracking_sample(pose, route, t, steer):
@@ -192,7 +192,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
         snapshot = planner.latest(tick, pose, predicted)
         if snapshot is not None:
             try:
-                previous = tracked_command(tracker, snapshot, tick, predicted, previous, dt_cmd, planner.course)
+                previous = tracked_command(tracker, snapshot, tick, predicted, previous, planner.course)
             except (ValueError, RuntimeError) as exc:
                 return np.asarray(logs), f'first rejection at {tick*PERIOD:.2f}s: {exc}'
         logs.append(tracking_sample(pose, route, tick*PERIOD, previous[1]))

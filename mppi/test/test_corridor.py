@@ -179,10 +179,10 @@ class TrackerCorridorTest(unittest.TestCase):
         for stage in range(tracker.cfg.H):
             np.testing.assert_array_equal(calls[stage, 'lbu'], [-2., -.2])
             np.testing.assert_array_equal(calls[stage, 'ubu'], [1., .25])
+        for stage in range(1, tracker.cfg.H):
             self.assertEqual(calls[stage, 'lh'][0], -.025)
             self.assertEqual(calls[stage, 'uh'][0], .025)
-        self.assertEqual(len(calls[0, 'lh']), 1)
-        self.assertEqual(len(calls[1, 'lh']), 2)
+        self.assertNotIn((0, 'lh'), calls)  # first step has no slew constraint
 
     def test_speed_bounds_skip_redundant_writes_and_restore_after_recovery(self):
         tracker = self.tracker(MIN_SPEED=0., MAX_SPEED=2., MIN_ACCEL=-2.)
@@ -284,24 +284,6 @@ class TrackerCorridorTest(unittest.TestCase):
         np.testing.assert_allclose(shifted_u[:, 0], [2., 2., 2.])
         np.testing.assert_allclose(shifted_c[:, 0], [2., 3., 3., 3.])
         np.testing.assert_allclose(shifted_r, [.3, .2, .2, .2])
-
-    def test_stage0_dt_cmd_updates_slew_bound_and_read_controls_check(self):
-        tracker = self.tracker(MIN_ACCEL=-3., MAX_ACCEL=3., MIN_STEER=-.35, MAX_STEER=.35)
-        tracker.max_steer_rate = 2.0
-        tracker._stage0_slew_dt = tracker.cfg.DT
-        tracker._load_speed_bounds = Mock()
-        tracker._load_tracking_targets = Mock()
-        tracker._load_reference(np.zeros(6), np.zeros((4, 6)), np.zeros((3, 2)), np.zeros((4, 4)),
-                                stage0_dt=0.02)
-        calls = tracker.solver.constraints_set.call_args_list
-        self.assertEqual(calls[0].args[:2], (0, 'lh'))
-        np.testing.assert_allclose(calls[0].args[2], [-0.04])
-        np.testing.assert_allclose(calls[1].args[2], [0.04])
-
-        tracker.solver.get_flat.return_value = np.array([0., 0.05, 0., 0.05, 0., 0.05])
-        with self.assertRaisesRegex(RuntimeError, 'stage-0 steering slew'):
-            tracker._read_controls(np.zeros(2), stage0_dt=0.02)
-        np.testing.assert_allclose(tracker._read_controls(np.zeros(2), stage0_dt=0.05)[0], [0., 0.05])
 
 
 class AsyncSteeringHistoryTest(unittest.TestCase):
@@ -530,10 +512,11 @@ class AsyncCorridorTest(unittest.TestCase):
         self.assertIsNone(submitted.steering_prefix)
         np.testing.assert_array_equal(submitted.previous_control, [0., 0.])
         np.testing.assert_allclose(solve_args[1][:, 0], [1., 2., 3., 3.])
-        self.assertLessEqual(solve_kwargs['dt_cmd'], 0.05)
-        self.assertGreater(solve_kwargs['dt_cmd'], 0.0)
+        self.assertNotIn('dt_cmd', solve_kwargs)
         node._publish_drive.assert_called_once()
-        self.assertAlmostEqual(node._publish_drive.call_args.kwargs['dt'], solve_kwargs['dt_cmd'])
+        # The speed setpoint still integrates over the real command interval.
+        self.assertGreater(node._publish_drive.call_args.kwargs['dt'], 0.0)
+        self.assertLessEqual(node._publish_drive.call_args.kwargs['dt'], 0.05)
         node._publish_stop.assert_not_called()
 
         bad_snapshot = c.CorridorPlanSnapshot(

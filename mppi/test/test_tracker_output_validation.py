@@ -1,0 +1,41 @@
+"""Output contract, without native acados or ROS."""
+import unittest
+from unittest.mock import Mock
+
+import numpy as np
+
+from acados_tracker import AcadosTracker
+from controller_config import MPPIConfig
+
+
+class TrackerOutputValidationTest(unittest.TestCase):
+    def tracker(self, steering):
+        tracker = object.__new__(AcadosTracker)
+        tracker.cfg = MPPIConfig(H=len(steering))
+        tracker.max_steer_rate = 2.
+        tracker.solver = Mock()
+        controls = np.column_stack((np.zeros(len(steering)), steering))
+        tracker.solver.get_flat.return_value = controls.ravel()
+        return tracker
+
+    def test_first_step_may_jump_from_the_previous_command(self):
+        for steering in (.30, -.30):
+            with self.subTest(steering=steering):
+                result = self.tracker([steering] * 3)._read_controls()
+                np.testing.assert_allclose(result[:, 1], steering)
+
+    def test_later_steps_keep_the_slew_limit(self):
+        with self.assertRaisesRegex(RuntimeError, 'steering slew limit violated: stage=1'):
+            self.tracker([.2, -.2, -.2])._read_controls()
+
+    def test_non_finite_and_out_of_bounds_controls_are_rejected(self):
+        for action in ([np.nan, 0.], [0., np.inf], [4., 0.], [-4., 0.], [0., .36], [0., -.36]):
+            with self.subTest(action=action):
+                tracker = self.tracker([0.] * 3)
+                tracker.solver.get_flat.return_value = np.tile(action, (3, 1)).ravel()
+                with self.assertRaisesRegex(RuntimeError, 'invalid or out-of-bounds controls'):
+                    tracker._read_controls()
+
+
+if __name__ == '__main__':
+    unittest.main()

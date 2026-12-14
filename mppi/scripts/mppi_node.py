@@ -1763,7 +1763,6 @@ class MPPI(Node):
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
                     planning.x0, states, controls, self._last_tracker_action, reference, corridor)
-            self._log_tracker_slew()
         except (RuntimeError, ValueError) as exc:
             self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
             with self.profiler.measure('host.stop_publish'):
@@ -1868,8 +1867,7 @@ class MPPI(Node):
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
                     planning_x0, states, controls, self._last_tracker_action,
-                    reference=states, corridor=corridor, dt_cmd=dt_cmd)
-            self._log_tracker_slew()
+                    reference=states, corridor=corridor)
             self._last_tracked_plan = tracked.copy()
             self._last_tracked_mono = solve_mono
             self._consecutive_mpc_fallbacks = 0
@@ -2086,11 +2084,6 @@ class MPPI(Node):
         self._control_latencies.clear()
         self._control_periods.clear()
         self._stats_window_start = end
-
-    def _log_tracker_slew(self):
-        """Publish optional solver diagnostics in the host layer, including accepted slack."""
-        for message in self.tracker.slew_warnings:
-            self.get_logger().warning(message, throttle_duration_sec=1.0)
 
     def _stop_steering(self):
         """Keep sent steering through braking; center only on fresh standstill evidence."""

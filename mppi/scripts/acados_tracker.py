@@ -55,7 +55,6 @@ TERMINAL_WEIGHTS = (13.5, 13.5, 13.0, 5.5, 0.0, 0.0)
 INACTIVE_RADIUS = 10.0
 CORRIDOR_LOWER = -150.0  # lower bound of (x-cx)^2 + (y-cy)^2 - r^2
 CORRIDOR_SLACK = (1e2, 1e4)  # L1 and L2 penalty on corridor violation
-STAGE0_SLEW_SLACK = (1e1, 1e3)  # L1 and L2 penalty on stage-0 steering slew violation
 
 
 def dynamics_parameters(cfg):
@@ -72,7 +71,7 @@ def _path_normals(states):
 
 
 def build_ocp(cfg, max_steer_rate, export_directory, *,
-              slack_stage0_slew=False, corridor_formulation='ball',
+              corridor_formulation='ball',
               use_lever=False, servo_rate=0.0):
     """Generate discrete nonlinear OCP; acados differentiates it online for RTI."""
     import casadi as ca
@@ -130,8 +129,6 @@ def build_ocp(cfg, max_steer_rate, export_directory, *,
     model.cost_y_expr_e = ca.vertcat(pose_xy, model.x[2:4], pos_error)
     model.con_h_expr = ca.vertcat(model.u[1] - model.x[5], corridor_con)
     model.con_h_expr_e = corridor_con
-    # acados skips con_h_expr at stage 0, so slew from the last command needs its own
-    model.con_h_expr_0 = model.u[1] - model.x[5]
 
     ocp = AcadosOcp()
     ocp.model = model
@@ -174,8 +171,6 @@ def build_ocp(cfg, max_steer_rate, export_directory, *,
         c_lo, c_hi = CORRIDOR_LOWER, 0.0
     ocp.constraints.lh = np.array([-slew, c_lo])
     ocp.constraints.uh = np.array([slew, c_hi])
-    ocp.constraints.lh_0 = np.array([-slew])
-    ocp.constraints.uh_0 = np.array([slew])
     ocp.constraints.lh_e = np.array([c_lo])
     ocp.constraints.uh_e = np.array([c_hi])
     # Soft corridor: a hard ball can make the real-time QP infeasible
@@ -185,13 +180,6 @@ def build_ocp(cfg, max_steer_rate, export_directory, *,
     for suffix in ('', '_e'):
         for name, value in (('zl', l1), ('zu', l1), ('Zl', l2), ('Zu', l2)):
             setattr(ocp.cost, name + suffix, np.array([value]))
-    if slack_stage0_slew:
-        sl1, sl2 = STAGE0_SLEW_SLACK
-        ocp.constraints.idxsh_0 = np.array([0])
-        ocp.cost.zl_0 = np.array([sl1])
-        ocp.cost.zu_0 = np.array([sl1])
-        ocp.cost.Zl_0 = np.array([sl2])
-        ocp.cost.Zu_0 = np.array([sl2])
     ocp.code_export_directory = str(Path(export_directory).resolve())
     return ocp
 
@@ -382,10 +370,9 @@ class AcadosTracker:
     """RTI iterations, relinearized at fresh MPPI nominal on each control tick."""
 
     profiler = StageProfiler()  # disabled unless the host attaches its profiler
-    slew_warnings = ()  # host logs accepted soft-constraint violations
 
     def __init__(self, cfg, *, max_steer_rate=np.pi, export_directory=None,
-                 generate=True, slack_stage0_slew=False, corridor_formulation='ball',
+                 generate=True, corridor_formulation='ball',
                  use_lever=False, servo_rate=0.0):
         try:
             from acados_template import AcadosOcpSolver
@@ -397,7 +384,6 @@ class AcadosTracker:
             raise ValueError('Tracker horizon, timestep and steering rate must be positive')
         self.cfg = cfg
         self.max_steer_rate = max_steer_rate
-        self._slack_stage0_slew = slack_stage0_slew
         self._corridor_formulation = corridor_formulation
         self._use_lever = use_lever
         self._servo_rate = float(servo_rate)
@@ -407,7 +393,6 @@ class AcadosTracker:
         if generate:
             ocp = build_ocp(
                 cfg, max_steer_rate, directory,
-                slack_stage0_slew=slack_stage0_slew,
                 corridor_formulation=corridor_formulation,
                 use_lever=use_lever,
                 servo_rate=self._servo_rate,
@@ -421,7 +406,6 @@ class AcadosTracker:
         self._speed_bound_steps = np.arange(1, cfg.H + 1) * cfg.DT
         self._speed_bounds = None
         self._corridor_weights_active = None
-        self._stage0_slew_dt = cfg.DT
 
     def _load_formulation(self, directory):
         """Check compiled structure/dynamics; numerical limits load at runtime."""
@@ -429,7 +413,6 @@ class AcadosTracker:
         from acados_template import AcadosOcp
 
         ocp = AcadosOcp.from_json(str(directory / 'acados_ocp.json'))
-        self._slack_stage0_slew = len(ocp.constraints.idxsh_0) > 0
         nx = ocp.model.x.numel()
         np_count = ocp.model.p.numel()
         has_servo = nx == 7
@@ -454,7 +437,6 @@ class AcadosTracker:
             self._servo_rate = float(ocp.parameter_values[-1])
         expected = build_ocp(
             self.cfg, self.max_steer_rate, directory,
-            slack_stage0_slew=self._slack_stage0_slew,
             corridor_formulation=self._corridor_formulation,
             use_lever=self._use_lever,
             servo_rate=self._servo_rate if has_servo else 0.0,
@@ -488,33 +470,14 @@ class AcadosTracker:
         ocp.code_gen_options.acados_lib_path = str(acados_root / 'lib')
         return ocp
 
-    def _load_reference(self, initial, nominal, controls, targets, stage0_dt=None):
-        """Set RTI iterate, tracking targets, measured initial state, and stage-0 slew."""
+    def _load_reference(self, initial, nominal, controls, targets):
+        """Set RTI iterate, tracking targets and measured initial state."""
         self.solver.set_flat('x', nominal.ravel())
         self.solver.set_flat('u', controls.ravel())
         self._load_tracking_targets(controls, targets)
         self.solver.set(0, 'lbx', initial)
         self.solver.set(0, 'ubx', initial)
         self._load_speed_bounds(initial[3])
-        if stage0_dt is not None:
-            self._load_stage0_slew(stage0_dt)
-
-    def _resolve_stage0_dt(self, dt_cmd):
-        if dt_cmd is None:
-            return self.cfg.DT
-        dt_value = float(dt_cmd)
-        if not np.isfinite(dt_value) or dt_value <= 0.0:
-            raise ValueError('Tracker command interval dt_cmd must be finite and positive')
-        return min(dt_value, self.cfg.DT)
-
-    def _load_stage0_slew(self, stage0_dt):
-        if getattr(self, '_stage0_slew_dt', None) is not None and np.isclose(
-                stage0_dt, self._stage0_slew_dt, rtol=0.0, atol=1e-9):
-            return
-        slew = self.max_steer_rate * stage0_dt
-        self.solver.constraints_set(0, 'lh', np.array([-slew]))
-        self.solver.constraints_set(0, 'uh', np.array([slew]))
-        self._stage0_slew_dt = stage0_dt
 
     def _load_tracking_targets(self, controls, targets):
         """Pack the stage and terminal nonlinear least-squares references."""
@@ -534,8 +497,9 @@ class AcadosTracker:
         for stage in range(self.cfg.H):
             self.solver.constraints_set(stage, 'lbu', lower_u)
             self.solver.constraints_set(stage, 'ubu', upper_u)
-            self.solver.constraints_set(stage, 'lh', lower_h[:1] if stage == 0 else lower_h)
-            self.solver.constraints_set(stage, 'uh', upper_h[:1] if stage == 0 else upper_h)
+        for stage in range(1, self.cfg.H):  # no nonlinear constraint at stage 0
+            self.solver.constraints_set(stage, 'lh', lower_h)
+            self.solver.constraints_set(stage, 'uh', upper_h)
         self.solver.constraints_set(self.cfg.H, 'lh', lower_h[1:])
         self.solver.constraints_set(self.cfg.H, 'uh', upper_h[1:])
 
@@ -630,7 +594,7 @@ class AcadosTracker:
         self.solver.cost_set(self.cfg.H, 'W', terminal_w)
         self._corridor_weights_active = active
 
-    def _read_controls(self, previous_control, stage0_dt=None):
+    def _read_controls(self):
         """Reject unusable RTI output rather than retaining last drive command."""
         controls = self.solver.get_flat('u').reshape(self.cfg.H, 2)
         lower = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
@@ -638,51 +602,28 @@ class AcadosTracker:
         if (not np.isfinite(controls).all() or np.any(controls < lower - 1e-5)
                 or np.any(controls > upper + 1e-5)):
             raise RuntimeError('acados returned invalid or out-of-bounds controls')
-        self._validate_steering_slew(controls, previous_control, stage0_dt)
+        self._validate_steering_slew(controls)
         return np.clip(controls, lower, upper)
 
-    def _validate_steering_slew(self, controls, previous_control, stage0_dt):
-        """Honor the loaded OCP's soft stage-0 contract; later slew stays hard."""
-        self.slew_warnings = ()
-        dt = self.cfg.DT if stage0_dt is None else stage0_dt
-        soft = getattr(self, '_slack_stage0_slew', False)
-        if abs(controls[0, 1] - previous_control[1]) > self.max_steer_rate * dt + 1e-5:
-            detail = self._steering_slew_detail(0, previous_control[1], controls[0, 1], dt, soft)
-            if not soft:
-                raise RuntimeError(f'acados stage-0 steering slew limit violated: {detail}')
-            self.slew_warnings = (f'acados soft stage-0 steering slew exceeded: {detail}',)
-        violations = np.flatnonzero(
-            np.abs(np.diff(controls[:, 1])) > self.max_steer_rate * self.cfg.DT + 1e-5)
+    def _validate_steering_slew(self, controls):
+        """Check slew between planned steps; the first step is unconstrained."""
+        allowed = self.max_steer_rate * self.cfg.DT
+        violations = np.flatnonzero(np.abs(np.diff(controls[:, 1])) > allowed + 1e-5)
         if len(violations):
             stage = int(violations[0]) + 1
-            detail = self._steering_slew_detail(
-                stage, controls[stage-1, 1], controls[stage, 1], self.cfg.DT, False)
-            raise RuntimeError(f'acados steering slew limit violated: {detail}')
-
-    def _steering_slew_detail(self, stage, previous, steering, dt, soft):
-        """Capture offending control and optional native slack without affecting safety checks."""
-        slack = {}
-        for field in ('sl', 'su'):
-            try:
-                values = np.asarray(self.solver.get(stage, field), dtype=float).ravel()
-                slack[field] = values.tolist() if np.isfinite(values).all() else 'non-finite'
-            except (AttributeError, KeyError, TypeError, ValueError, RuntimeError, NotImplementedError):
-                slack[field] = 'unavailable'
-        return (f'stage={stage}, previous_steer={previous:.6f} rad, '
-                f'steer={steering:.6f} rad, delta={steering-previous:.6f} rad, '
-                f'allowed_delta={self.max_steer_rate*dt:.6f} rad, dt={dt:.6f} s, '
-                f'max_steer_rate={self.max_steer_rate:.6f} rad/s, soft={soft}, '
-                f'sl={slack["sl"]}, su={slack["su"]}')
+            previous, steering = controls[stage - 1:stage + 1, 1]
+            raise RuntimeError(
+                f'acados steering slew limit violated: stage={stage}, '
+                f'previous_steer={previous:.6f} rad, steer={steering:.6f} rad, '
+                f'allowed_delta={allowed:.6f} rad')
 
     def solve(self, x0, states, controls, previous_control, reference, corridor=None,
-              dt_cmd=None, wheel_steer=None):
+              wheel_steer=None):
         """RTI from the MPPI warm start. corridor = (centers (H+1, 2), radii (H+1,)) or None.
 
         With a corridor, CORRIDOR_SQP_ITERS iterations: the first linearizes the
         ball at its center (zero gradient), the next ones enforce it.
         """
-        self.slew_warnings = ()
-        stage0_dt = self._resolve_stage0_dt(dt_cmd)
         if corridor is not None:
             corridor, _ = clamp_corridor_tail(corridor)
         with self.profiler.measure('mpc.prepare_reference'):
@@ -693,13 +634,13 @@ class AcadosTracker:
                 wheel_steer=wheel_steer,
             )
         with self.profiler.measure('mpc.load_reference_and_limits'):
-            self._load_reference(initial, nominal, controls, targets, stage0_dt)
+            self._load_reference(initial, nominal, controls, targets)
         with self.profiler.measure('mpc.load_corridor_parameters_weights'):
             self._load_corridor(corridor, nominal)
         with self.profiler.measure('mpc.solve_total'):
             self._solve_iterations(1 if corridor is None else self.cfg.CORRIDOR_SQP_ITERS)
         with self.profiler.measure('mpc.read_controls'):
-            return self._read_controls(previous_control, stage0_dt)
+            return self._read_controls()
 
     def _solve_iterations(self, count):
         """Time each RTI call; accumulate native stats across all calls this tick."""

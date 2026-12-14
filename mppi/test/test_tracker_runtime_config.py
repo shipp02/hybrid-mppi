@@ -9,7 +9,7 @@ import unittest
 
 import numpy as np
 
-from acados_tracker import AcadosTracker, STAGE0_SLEW_SLACK
+from acados_tracker import AcadosTracker
 from controller_config import MPPIConfig
 from stage_profiler import StageProfiler
 
@@ -36,17 +36,13 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
         ocp = self.load(self.config())
         self.assertEqual(ocp.model.p.numel(), 10)
 
-    def test_shipped_solver_adds_slew_slack_only_at_stage_zero(self):
+    def test_shipped_solver_leaves_first_steering_step_unconstrained(self):
         ocp = self.load(self.config())
-        np.testing.assert_array_equal(ocp.constraints.idxsh_0, [0])
+        for field in (ocp.constraints.lh_0, ocp.constraints.uh_0, ocp.constraints.idxsh_0):
+            self.assertEqual(len(field), 0)
         # Later stage and terminal slacks remain on their ball constraints.
         np.testing.assert_array_equal(ocp.constraints.idxsh, [1])
         np.testing.assert_array_equal(ocp.constraints.idxsh_e, [0])
-        l1, l2 = STAGE0_SLEW_SLACK
-        for cost in (ocp.cost.zl_0, ocp.cost.zu_0):
-            np.testing.assert_array_equal(cost, [l1])
-        for cost in (ocp.cost.Zl_0, ocp.cost.Zu_0):
-            np.testing.assert_array_equal(cost, [l2])
 
     def test_changed_horizon_or_timestep_is_rejected(self):
         for override in (dict(H=41), dict(DT=.1)):
@@ -102,10 +98,10 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
             from acados_tracker import prepare_reference
             initial, nominal, _, targets = prepare_reference(
                 states[0], states, controls_a, previous, cfg, states)
-            tracker._load_reference(initial, nominal, controls_a, targets, cfg.DT)
+            tracker._load_reference(initial, nominal, controls_a, targets)
             tracker._load_corridor(corridor, nominal)
             cost_a = tracker.solver.get_cost()
-            tracker._load_reference(initial, nominal, controls_b, targets, cfg.DT)
+            tracker._load_reference(initial, nominal, controls_b, targets)
             tracker.solver.set_flat('u', controls_a.ravel())
             cost_b = tracker.solver.get_cost()
             self.assertAlmostEqual(cost_a, cost_b, places=9)
