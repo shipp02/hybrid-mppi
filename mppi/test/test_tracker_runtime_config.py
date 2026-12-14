@@ -34,14 +34,15 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
     def test_runtime_limits_and_calibration_need_no_regeneration(self):
         # Both wider and narrower limits are legal; bounds come from runtime config.
         ocp = self.load(self.config())
-        self.assertEqual(ocp.model.p.numel(), 10)
+        self.assertEqual(ocp.model.p.numel(), 11)
 
-    def test_shipped_solver_leaves_first_steering_step_unconstrained(self):
+    def test_shipped_solver_constrains_only_grip_on_the_first_step(self):
         ocp = self.load(self.config())
-        for field in (ocp.constraints.lh_0, ocp.constraints.uh_0, ocp.constraints.idxsh_0):
-            self.assertEqual(len(field), 0)
-        # Later stage and terminal slacks remain on their ball constraints.
-        np.testing.assert_array_equal(ocp.constraints.idxsh, [1])
+        # Stage 0 has no steering slew limit, only the soft lateral acceleration bound.
+        self.assertEqual(ocp.model.con_h_expr_0.numel(), 1)
+        np.testing.assert_array_equal(ocp.constraints.idxsh_0, [0])
+        # Later stages soften the ball and grip; the terminal stage only the ball.
+        np.testing.assert_array_equal(ocp.constraints.idxsh, [1, 2])
         np.testing.assert_array_equal(ocp.constraints.idxsh_e, [0])
 
     def test_changed_horizon_or_timestep_is_rejected(self):
@@ -52,6 +53,30 @@ class TrackerRuntimeConfigTest(unittest.TestCase):
     def test_changed_compiled_integrator_is_rejected(self):
         with self.assertRaisesRegex(ValueError, 'dynamics do not match'):
             self.load(replace(self.config(), INTEGRATOR='euler'))
+
+    @unittest.skipUnless(NATIVE_DIR, 'Set TRACKER_NATIVE_DIR to compiled solver directory')
+    def test_native_solver_keeps_its_plan_within_the_grip_limit(self):
+        cfg = MPPIConfig(MAX_SPEED=5., UNDERSTEER=.02, MAX_LAT_ACCEL=2.)
+        with tempfile.TemporaryDirectory(prefix='tracker-grip-test-') as directory:
+            root = Path(directory)
+            shutil.copy(GENERATED / 'acados_ocp.json', root / 'acados_ocp.json')
+            for library in Path(NATIVE_DIR).glob('libacados_ocp_solver_*'):
+                shutil.copy(library, root / library.name)
+            tracker = AcadosTracker(cfg, export_directory=root, generate=False)
+            # A 1.5 m radius arc at 3 m/s asks for 6 m/s^2, three times the limit.
+            angle = np.arange(cfg.H + 1) * cfg.DT * 3. / 1.5
+            states = np.column_stack((1.5*np.sin(angle), 1.5*(1.-np.cos(angle)), angle,
+                                      np.full(cfg.H + 1, 3.)))
+            controls = np.tile([0., .3], (cfg.H, 1))
+            # Wide balls: the corridor's soft penalty does not compete with the grip one, and
+            # corridor mode runs the car's SQP iterations.
+            corridor = states[:, :2], np.full(cfg.H + 1, 10.)
+            first = tracker.solve(states[0], states, controls, controls[0],
+                                  reference=states, corridor=corridor)[0]
+            speed = states[0, 3]
+            yaw_rate = speed*np.tan(first[1])/(cfg.WB + cfg.UNDERSTEER*speed**2)
+            self.assertLess(abs(speed*yaw_rate), cfg.MAX_LAT_ACCEL*1.05)
+            self.assertLess(np.abs(tracker.planned_lateral_accel()).max(), cfg.MAX_LAT_ACCEL*1.05)
 
     @unittest.skipUnless(NATIVE_DIR, 'Set TRACKER_NATIVE_DIR to compiled solver directory')
     def test_native_solver_reuses_code_with_different_limits_and_wheelbase(self):

@@ -36,6 +36,7 @@ extern "C" {
 #define casadi_s3 CASADI_PREFIX(s3)
 #define casadi_s4 CASADI_PREFIX(s4)
 #define casadi_s5 CASADI_PREFIX(s5)
+#define casadi_s6 CASADI_PREFIX(s6)
 #define casadi_sq CASADI_PREFIX(sq)
 
 /* Symbol visibility in DLLs */
@@ -58,40 +59,73 @@ casadi_real casadi_sq(casadi_real x) { return x*x;}
 static const casadi_int casadi_s0[3] = {6, 1, 1};
 static const casadi_int casadi_s1[3] = {2, 1, 1};
 static const casadi_int casadi_s2[3] = {0, 1, 1};
-static const casadi_int casadi_s3[3] = {10, 1, 1};
-static const casadi_int casadi_s4[9] =
-  {8, 2, 0, 2, 4, 1, 7, 2,
-  3};
-static const casadi_int casadi_s5[3] = {2, 0, 1};
+static const casadi_int casadi_s3[3] = {11, 1, 1};
+static const casadi_int casadi_s4[3] = {3, 1, 1};
+static const casadi_int casadi_s5[12] =
+  {8, 3, 0, 2, 4, 6, 1, 7,
+  2, 3, 1, 5};
+static const casadi_int casadi_s6[3] = {3, 0, 1};
 
-/* mppi_bicycle_tracker_constr_h_fun_jac_uxt_zt:(i0[6],i1[2],i2[0],i3[10])->(o0[2],o1[8x2,4nz],o2[2x0]) */
+/* mppi_bicycle_tracker_constr_h_fun_jac_uxt_zt:(i0[6],i1[2],i2[0],i3[11])->(o0[3],o1[8x3,6nz],o2[3x0]) */
 static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw, casadi_real* w, int mem) {
-  casadi_real a0, a1, a2, a3;
+  casadi_real a0, a1, a2, a3, a4, a5, a6, a7, a8, a9;
   a0=arg[1]? arg[1][1] : 0;
   a1=arg[0]? arg[0][5] : 0;
-  a0=(a0-a1);
-  if (res[0]!=0) res[0][0]=a0;
-  a0=arg[0]? arg[0][0] : 0;
-  a1=arg[3]? arg[3][0] : 0;
-  a0=(a0-a1);
-  a1=casadi_sq(a0);
-  a2=arg[0]? arg[0][1] : 0;
-  a3=arg[3]? arg[3][1] : 0;
-  a2=(a2-a3);
-  a3=casadi_sq(a2);
-  a1=(a1+a3);
-  a3=arg[3]? arg[3][2] : 0;
-  a3=casadi_sq(a3);
-  a1=(a1-a3);
-  if (res[0]!=0) res[0][1]=a1;
-  a1=1.;
-  if (res[1]!=0) res[1][0]=a1;
-  a1=-1.;
-  if (res[1]!=0) res[1][1]=a1;
-  a0=(a0+a0);
-  if (res[1]!=0) res[1][2]=a0;
-  a2=(a2+a2);
-  if (res[1]!=0) res[1][3]=a2;
+  a1=(a0-a1);
+  if (res[0]!=0) res[0][0]=a1;
+  a1=arg[0]? arg[0][0] : 0;
+  a2=arg[3]? arg[3][0] : 0;
+  a1=(a1-a2);
+  a2=casadi_sq(a1);
+  a3=arg[0]? arg[0][1] : 0;
+  a4=arg[3]? arg[3][1] : 0;
+  a3=(a3-a4);
+  a4=casadi_sq(a3);
+  a2=(a2+a4);
+  a4=arg[3]? arg[3][2] : 0;
+  a4=casadi_sq(a4);
+  a2=(a2-a4);
+  if (res[0]!=0) res[0][1]=a2;
+  a2=arg[0]? arg[0][3] : 0;
+  a4=arg[3]? arg[3][6] : 0;
+  a0=(a0+a4);
+  a4=tan(a0);
+  a5=(a2*a4);
+  a6=arg[3]? arg[3][5] : 0;
+  a5=(a5*a6);
+  a7=arg[3]? arg[3][9] : 0;
+  a8=arg[3]? arg[3][10] : 0;
+  a9=casadi_sq(a2);
+  a9=(a8*a9);
+  a7=(a7+a9);
+  a5=(a5/a7);
+  a9=(a2*a5);
+  if (res[0]!=0) res[0][2]=a9;
+  a9=1.;
+  if (res[1]!=0) res[1][0]=a9;
+  a9=-1.;
+  if (res[1]!=0) res[1][1]=a9;
+  a1=(a1+a1);
+  if (res[1]!=0) res[1][2]=a1;
+  a3=(a3+a3);
+  if (res[1]!=0) res[1][3]=a3;
+  a0=cos(a0);
+  a0=casadi_sq(a0);
+  a0=(a2/a0);
+  a0=(a6*a0);
+  a0=(a0/a7);
+  a0=(a2*a0);
+  if (res[1]!=0) res[1][4]=a0;
+  a6=(a6*a4);
+  a6=(a6/a7);
+  a7=(a5/a7);
+  a4=(a2+a2);
+  a8=(a8*a4);
+  a7=(a7*a8);
+  a6=(a6-a7);
+  a2=(a2*a6);
+  a5=(a5+a2);
+  if (res[1]!=0) res[1][5]=a5;
   return 0;
 }
 
@@ -164,9 +198,9 @@ CASADI_SYMBOL_EXPORT const casadi_int* mppi_bicycle_tracker_constr_h_fun_jac_uxt
 
 CASADI_SYMBOL_EXPORT const casadi_int* mppi_bicycle_tracker_constr_h_fun_jac_uxt_zt_sparsity_out(casadi_int i) {
   switch (i) {
-    case 0: return casadi_s1;
-    case 1: return casadi_s4;
-    case 2: return casadi_s5;
+    case 0: return casadi_s4;
+    case 1: return casadi_s5;
+    case 2: return casadi_s6;
     default: return 0;
   }
 }

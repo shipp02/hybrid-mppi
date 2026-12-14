@@ -136,12 +136,13 @@ class TrackerCorridorTest(unittest.TestCase):
         tracker._load_corridor((centers, radii), np.zeros((4, 4)))
         field, values = tracker.solver.set_flat.call_args.args
         self.assertEqual(field, 'p')
-        params = values.reshape(4, 10)
+        params = values.reshape(4, 11)
         np.testing.assert_allclose(params[:, :3], np.column_stack((centers, radii)))
         np.testing.assert_allclose(params[:, 3:], np.tile([
             tracker.cfg.MIN_SPEED, tracker.cfg.MAX_SPEED,
             tracker.cfg.STEERING_CURVATURE_GAIN, tracker.cfg.STEERING_OFFSET,
-            tracker.cfg.MIN_ACCEL, tracker.cfg.MAX_ACCEL, tracker.cfg.WB], (4, 1)))
+            tracker.cfg.MIN_ACCEL, tracker.cfg.MAX_ACCEL, tracker.cfg.WB,
+            tracker.cfg.UNDERSTEER], (4, 1)))
         weights = tracker.solver.cost_set.call_args_list[0].args[2]
         self.assertEqual(weights[-1, -1], tracker.cfg.CORRIDOR_Q)
         self.assertEqual(weights[7, 7], 200.)  # steering change
@@ -157,10 +158,10 @@ class TrackerCorridorTest(unittest.TestCase):
         tracker = self.tracker()
         nominal = np.column_stack((np.arange(4.), np.ones(4), np.zeros(4), np.ones(4)))
         tracker._load_corridor(None, nominal)
-        params = tracker.solver.set_flat.call_args.args[1].reshape(4, 10)
+        params = tracker.solver.set_flat.call_args.args[1].reshape(4, 11)
         np.testing.assert_allclose(params[:, :2], nominal[:, :2])
         np.testing.assert_allclose(params[:, 2], INACTIVE_RADIUS)
-        self.assertEqual(params.shape, (4, 10))
+        self.assertEqual(params.shape, (4, 11))
         weights = tracker.solver.cost_set.call_args_list[0].args[2]
         self.assertEqual((weights[-1, -1], weights[7, 7]), (0.0, 10.0))
         self.assertTrue(np.all(np.diag(weights)[:3] > 0.))
@@ -183,7 +184,7 @@ class TrackerCorridorTest(unittest.TestCase):
         for stage in range(1, tracker.cfg.H):
             self.assertEqual(calls[stage, 'lh'][0], -.025)
             self.assertEqual(calls[stage, 'uh'][0], .025)
-        self.assertNotIn((0, 'lh'), calls)  # first step has no slew constraint
+        self.assertEqual(len(calls[0, 'lh']), 1)  # first step bounds grip, not slew
 
     def test_speed_bounds_skip_redundant_writes_and_restore_after_recovery(self):
         tracker = self.tracker(MIN_SPEED=0., MAX_SPEED=2., MIN_ACCEL=-2.)
@@ -213,7 +214,7 @@ class TrackerCorridorTest(unittest.TestCase):
 
         tracker._load_corridor((corridor[0] + 1., corridor[1]), nominal)
         tracker.solver.cost_set.assert_not_called()
-        np.testing.assert_array_equal(tracker.solver.set_flat.call_args.args[1].reshape(4, 10)[:, :2], 2.)
+        np.testing.assert_array_equal(tracker.solver.set_flat.call_args.args[1].reshape(4, 11)[:, :2], 2.)
 
         tracker._load_corridor(None, nominal)
         tracker._load_corridor(corridor, nominal)

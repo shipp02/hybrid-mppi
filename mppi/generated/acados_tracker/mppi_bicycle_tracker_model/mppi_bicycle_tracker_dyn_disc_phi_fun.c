@@ -35,6 +35,7 @@ extern "C" {
 #define casadi_s0 CASADI_PREFIX(s0)
 #define casadi_s1 CASADI_PREFIX(s1)
 #define casadi_s2 CASADI_PREFIX(s2)
+#define casadi_sq CASADI_PREFIX(sq)
 
 /* Symbol visibility in DLLs */
 #ifndef CASADI_SYMBOL_EXPORT
@@ -69,14 +70,16 @@ casadi_real casadi_fmin(casadi_real x, casadi_real y) {
 #endif
 }
 
+casadi_real casadi_sq(casadi_real x) { return x*x;}
+
 static const casadi_int casadi_s0[3] = {6, 1, 1};
 static const casadi_int casadi_s1[3] = {2, 1, 1};
-static const casadi_int casadi_s2[3] = {10, 1, 1};
+static const casadi_int casadi_s2[3] = {11, 1, 1};
 
-/* mppi_bicycle_tracker_dyn_disc_phi_fun:(i0[6],i1[2],i2[10])->(o0[6]) */
+/* mppi_bicycle_tracker_dyn_disc_phi_fun:(i0[6],i1[2],i2[11])->(o0[6]) */
 static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw, casadi_real* w, int mem) {
   casadi_real a00, a01, a02, a03, a04, a05, a06, a07, a08, a09, a10, a11;
-  casadi_real a12, a13, a14, a15, a16, a17, a18, a19;
+  casadi_real a12, a13, a14, a15, a16, a17, a18, a19, a20;
   a00=arg[0]? arg[0][0] : 0;
   a01=5.0000000000000003e-02;
   a02=arg[0]? arg[0][3] : 0;
@@ -110,61 +113,71 @@ static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw,
   a13=arg[2]? arg[2][5] : 0;
   a12=(a12*a13);
   a14=arg[2]? arg[2][9] : 0;
-  a12=(a12/a14);
-  a15=(a01*a12);
-  a15=(a15/a05);
-  a15=(a03+a15);
-  a16=cos(a15);
-  a16=(a09*a16);
-  a16=(a05*a16);
-  a04=(a04+a16);
-  a16=(a09*a11);
-  a16=(a16*a13);
-  a16=(a16/a14);
-  a17=(a01*a16);
-  a18=(a17/a05);
-  a18=(a03+a18);
-  a19=cos(a18);
-  a19=(a09*a19);
-  a19=(a05*a19);
-  a04=(a04+a19);
+  a15=arg[2]? arg[2][10] : 0;
+  a16=casadi_sq(a02);
+  a16=(a15*a16);
+  a16=(a14+a16);
+  a12=(a12/a16);
+  a16=(a01*a12);
+  a16=(a16/a05);
+  a16=(a03+a16);
+  a17=cos(a16);
+  a17=(a09*a17);
+  a17=(a05*a17);
+  a04=(a04+a17);
+  a17=(a09*a11);
+  a17=(a17*a13);
+  a18=casadi_sq(a09);
+  a18=(a15*a18);
+  a18=(a14+a18);
+  a17=(a17/a18);
+  a18=(a01*a17);
+  a19=(a18/a05);
+  a19=(a03+a19);
+  a20=cos(a19);
+  a20=(a09*a20);
+  a20=(a05*a20);
+  a04=(a04+a20);
   a07=(a02+a07);
-  a17=(a03+a17);
-  a19=cos(a17);
-  a19=(a07*a19);
-  a04=(a04+a19);
+  a18=(a03+a18);
+  a20=cos(a18);
+  a20=(a07*a20);
+  a04=(a04+a20);
   a04=(a01*a04);
-  a19=6.;
-  a04=(a04/a19);
+  a20=6.;
+  a04=(a04/a20);
   a00=(a00+a04);
   if (res[0]!=0) res[0][0]=a00;
   a00=arg[0]? arg[0][1] : 0;
   a04=sin(a03);
   a04=(a02*a04);
-  a15=sin(a15);
-  a15=(a09*a15);
-  a15=(a05*a15);
-  a04=(a04+a15);
-  a18=sin(a18);
-  a09=(a09*a18);
+  a16=sin(a16);
+  a16=(a09*a16);
+  a16=(a05*a16);
+  a04=(a04+a16);
+  a19=sin(a19);
+  a09=(a09*a19);
   a09=(a05*a09);
   a04=(a04+a09);
-  a17=sin(a17);
-  a17=(a07*a17);
-  a04=(a04+a17);
+  a18=sin(a18);
+  a18=(a07*a18);
+  a04=(a04+a18);
   a04=(a01*a04);
-  a04=(a04/a19);
+  a04=(a04/a20);
   a00=(a00+a04);
   if (res[0]!=0) res[0][1]=a00;
-  a16=(a05*a16);
-  a12=(a12+a16);
-  a12=(a12+a16);
-  a07=(a07*a11);
-  a07=(a07*a13);
-  a07=(a07/a14);
-  a12=(a12+a07);
+  a17=(a05*a17);
+  a12=(a12+a17);
+  a12=(a12+a17);
+  a11=(a07*a11);
+  a11=(a11*a13);
+  a07=casadi_sq(a07);
+  a15=(a15*a07);
+  a14=(a14+a15);
+  a11=(a11/a14);
+  a12=(a12+a11);
   a12=(a01*a12);
-  a12=(a12/a19);
+  a12=(a12/a20);
   a03=(a03+a12);
   if (res[0]!=0) res[0][2]=a03;
   a05=(a05*a08);
@@ -172,7 +185,7 @@ static int casadi_f0(const casadi_real** arg, casadi_real** res, casadi_int* iw,
   a03=(a03+a05);
   a03=(a03+a08);
   a01=(a01*a03);
-  a01=(a01/a19);
+  a01=(a01/a20);
   a02=(a02+a01);
   if (res[0]!=0) res[0][3]=a02;
   if (res[0]!=0) res[0][4]=a06;

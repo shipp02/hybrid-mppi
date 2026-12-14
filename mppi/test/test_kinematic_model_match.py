@@ -64,6 +64,13 @@ class KinematicLimitsTest(unittest.TestCase):
                                      (maximum + .5, 0.), (-.5, 0.)):
                     cases.append(dict(config=config, state=[1., -2., .7, speed],
                                       control=[accel, -.2]))
+        # Understeer, at speeds where the grip limit (a constraint in the tracker) is inactive.
+        for integrator in ('euler', 'rk4'):
+            config = dict(INTEGRATOR=integrator, MAX_SPEED=6., UNDERSTEER=.028, STEERING_OFFSET=0.,
+                          MAX_LAT_ACCEL=6., STEERING_CURVATURE_GAIN=1.19, WB=.33,
+                          MIN_ACCEL=-2., MAX_ACCEL=1.5)
+            for speed in (1., 2.5, 4.):
+                cases.append(dict(config=config, state=[0., 0., .2, speed], control=[.5, .15]))
         script = '''
 import json, sys
 sys.path.insert(0, sys.argv[1])
@@ -74,12 +81,12 @@ out = []
 for case in json.load(sys.stdin):
     config = case['config']
     cfg = MPPIConfig(INTEGRATOR=config['INTEGRATOR'])
-    x, u, p = ca.SX.sym('x', 4), ca.SX.sym('u', 2), ca.SX.sym('p', 7)
+    x, u, p = ca.SX.sym('x', 4), ca.SX.sym('u', 2), ca.SX.sym('p', 8)
     step = _bicycle_step(ca, x, u, cfg, p)
     fn = ca.Function('step', [x, u, p], [step])
     parameters = [0., config['MAX_SPEED'], config['STEERING_CURVATURE_GAIN'],
                   config['STEERING_OFFSET'], config['MIN_ACCEL'], config['MAX_ACCEL'],
-                  config['WB']]
+                  config['WB'], config.get('UNDERSTEER', 0.)]
     out.append(list(map(float, fn(case['state'], case['control'], parameters).full().ravel())))
 print(json.dumps(out))
 '''

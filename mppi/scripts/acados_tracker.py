@@ -6,6 +6,11 @@ from plan_alignment import align_yaw, clamp_corridor_tail
 from stage_profiler import StageProfiler
 
 
+def _yaw_rate(ca, speed, steer, gain, offset, wheelbase, understeer):
+    """MPPI's calibrated yaw rate; its grip clip is a constraint here instead."""
+    return speed * ca.tan(steer + offset) * gain / (wheelbase + understeer * speed ** 2)
+
+
 def _bicycle_step(ca, x, u, cfg, parameters=None):
     """Match MPPI's calibrated, bounded-acceleration kinematic integration.
 
@@ -16,10 +21,12 @@ def _bicycle_step(ca, x, u, cfg, parameters=None):
         speed_min, speed_max = cfg.MIN_SPEED, cfg.MAX_SPEED
         curvature_gain, steering_offset = cfg.STEERING_CURVATURE_GAIN, cfg.STEERING_OFFSET
         accel_min, accel_max, wheelbase = cfg.MIN_ACCEL, cfg.MAX_ACCEL, cfg.WB
+        understeer = cfg.UNDERSTEER
     else:
         speed_min, speed_max = parameters[0], parameters[1]
         curvature_gain, steering_offset = parameters[2], parameters[3]
         accel_min, accel_max, wheelbase = parameters[4], parameters[5], parameters[6]
+        understeer = parameters[7]
     lower = ca.fmin(accel_max, (speed_min - x[3]) / cfg.DT)
     upper = ca.fmax(accel_min, (speed_max - x[3]) / cfg.DT)
     accel = ca.fmin(ca.fmax(u[0], accel_min), accel_max)
@@ -28,8 +35,8 @@ def _bicycle_step(ca, x, u, cfg, parameters=None):
     def flow(state):
         return ca.vertcat(state[3] * ca.cos(state[2]),
                           state[3] * ca.sin(state[2]),
-                          state[3] * ca.tan(u[1] + steering_offset)
-                          * curvature_gain / wheelbase, accel)
+                          _yaw_rate(ca, state[3], u[1], curvature_gain, steering_offset,
+                                    wheelbase, understeer), accel)
 
     k1 = flow(x)
     if cfg.INTEGRATOR == 'euler':
@@ -49,13 +56,20 @@ TERMINAL_WEIGHTS = (13.5, 13.5, 13.0, 5.5, 0.0, 0.0)
 INACTIVE_RADIUS = 10.0
 CORRIDOR_LOWER = -150.0  # lower bound of (x-cx)^2 + (y-cy)^2 - r^2
 CORRIDOR_SLACK = (1e2, 1e4)  # L1 and L2 penalty on corridor violation
+GRIP_SLACK = (1e2, 1e4)  # L1 and L2 penalty on exceeding MAX_LAT_ACCEL [m/s^2]
+GRIP_UNLIMITED = 200.0  # bound standing in for an infinite MAX_LAT_ACCEL [m/s^2]
+
+
+def grip_limit(cfg):
+    """Lateral acceleration bound; finite, because huge bounds wreck HPIPM's scaling."""
+    return min(cfg.MAX_LAT_ACCEL, GRIP_UNLIMITED)
 
 
 def dynamics_parameters(cfg):
     """Runtime model values in the generated solver's parameter order."""
     return np.array([cfg.MIN_SPEED, cfg.MAX_SPEED,
                      cfg.STEERING_CURVATURE_GAIN, cfg.STEERING_OFFSET,
-                     cfg.MIN_ACCEL, cfg.MAX_ACCEL, cfg.WB])
+                     cfg.MIN_ACCEL, cfg.MAX_ACCEL, cfg.WB, cfg.UNDERSTEER])
 
 
 def build_ocp(cfg, max_steer_rate, export_directory):
@@ -67,15 +81,20 @@ def build_ocp(cfg, max_steer_rate, export_directory):
     model.name = 'mppi_bicycle_tracker'
     model.x = ca.SX.sym('x', 6)  # [x, y, yaw, v, prev_a, prev_cmd]
     model.u = ca.SX.sym('u', 2)
-    model.p = ca.SX.sym('p', 10)  # [cx, cy, radius, dynamics_parameters]
+    model.p = ca.SX.sym('p', 11)  # [cx, cy, radius, dynamics_parameters]
     model.disc_dyn_expr = ca.vertcat(
-        _bicycle_step(ca, model.x[:4], model.u, cfg, model.p[3:10]), model.u)
+        _bicycle_step(ca, model.x[:4], model.u, cfg, model.p[3:11]), model.u)
+    speed = model.x[3]
+    lat_accel = speed * _yaw_rate(ca, speed, model.u[1], model.p[5], model.p[6],
+                                  model.p[9], model.p[10])
 
     offset = model.x[:2] - model.p[:2]
     ball = ca.sumsqr(offset) - model.p[2] ** 2
     model.cost_y_expr = ca.vertcat(model.x[:4], model.u, model.u - model.x[4:6], offset)
     model.cost_y_expr_e = ca.vertcat(model.x[:4], offset)
-    model.con_h_expr = ca.vertcat(model.u[1] - model.x[5], ball)
+    # Stage 0 bounds only grip: its command is the one sent, and may jump from the last one.
+    model.con_h_expr_0 = lat_accel
+    model.con_h_expr = ca.vertcat(model.u[1] - model.x[5], ball, lat_accel)
     model.con_h_expr_e = ball
 
     ocp = AcadosOcp()
@@ -106,17 +125,22 @@ def build_ocp(cfg, max_steer_rate, export_directory):
     ocp.constraints.lbx_e = np.array([cfg.MIN_SPEED])
     ocp.constraints.ubx_e = np.array([cfg.MAX_SPEED])
     slew = max_steer_rate * cfg.DT
-    ocp.constraints.lh = np.array([-slew, CORRIDOR_LOWER])
-    ocp.constraints.uh = np.array([slew, 0.0])
+    grip = grip_limit(cfg)
+    ocp.constraints.lh_0 = np.array([-grip])
+    ocp.constraints.uh_0 = np.array([grip])
+    ocp.constraints.lh = np.array([-slew, CORRIDOR_LOWER, -grip])
+    ocp.constraints.uh = np.array([slew, 0.0, grip])
     ocp.constraints.lh_e = np.array([CORRIDOR_LOWER])
     ocp.constraints.uh_e = np.array([0.0])
-    # Soft corridor: a hard ball can make the real-time QP infeasible
-    l1, l2 = CORRIDOR_SLACK
-    ocp.constraints.idxsh = np.array([1])
+    # Soft corridor and grip: hard ones can make the real-time QP infeasible
+    ocp.constraints.idxsh_0 = np.array([0])
+    ocp.constraints.idxsh = np.array([1, 2])
     ocp.constraints.idxsh_e = np.array([0])
-    for suffix in ('', '_e'):
+    for suffix, slacks in (('_0', (GRIP_SLACK,)), ('', (CORRIDOR_SLACK, GRIP_SLACK)),
+                           ('_e', (CORRIDOR_SLACK,))):
+        l1, l2 = np.array(slacks).T
         for name, value in (('zl', l1), ('zu', l1), ('Zl', l2), ('Zu', l2)):
-            setattr(ocp.cost, name + suffix, np.array([value]))
+            setattr(ocp.cost, name + suffix, value)
     ocp.code_export_directory = str(Path(export_directory).resolve())
     return ocp
 
@@ -189,7 +213,7 @@ class AcadosTracker:
         if (ocp.solver_options.N_horizon != self.cfg.H
                 or not np.isclose(ocp.solver_options.tf, self.cfg.H * self.cfg.DT)
                 or ocp.model.x.numel() != 6 or ocp.model.u.numel() != 2
-                or ocp.model.p.numel() != 10):
+                or ocp.model.p.numel() != 11):
             raise ValueError('Prebuilt solver horizon, timestep or dimensions do not match')
         # Compare discrete dynamics at turns and speed saturation boundaries.
         import casadi as ca
@@ -236,15 +260,19 @@ class AcadosTracker:
         lower_u = np.array([self.cfg.MIN_ACCEL, self.cfg.MIN_STEER])
         upper_u = np.array([self.cfg.MAX_ACCEL, self.cfg.MAX_STEER])
         slew = self.max_steer_rate * self.cfg.DT
-        lower_h, upper_h = np.array([-slew, CORRIDOR_LOWER]), np.array([slew, 0.])
+        grip = grip_limit(self.cfg)
+        lower_h = np.array([-slew, CORRIDOR_LOWER, -grip])
+        upper_h = np.array([slew, 0., grip])
+        self.solver.constraints_set(0, 'lh', lower_h[2:])
+        self.solver.constraints_set(0, 'uh', upper_h[2:])
         for stage in range(self.cfg.H):
             self.solver.constraints_set(stage, 'lbu', lower_u)
             self.solver.constraints_set(stage, 'ubu', upper_u)
-        for stage in range(1, self.cfg.H):  # no nonlinear constraint at stage 0
+        for stage in range(1, self.cfg.H):
             self.solver.constraints_set(stage, 'lh', lower_h)
             self.solver.constraints_set(stage, 'uh', upper_h)
-        self.solver.constraints_set(self.cfg.H, 'lh', lower_h[1:])
-        self.solver.constraints_set(self.cfg.H, 'uh', upper_h[1:])
+        self.solver.constraints_set(self.cfg.H, 'lh', lower_h[1:2])
+        self.solver.constraints_set(self.cfg.H, 'uh', upper_h[1:2])
 
     def _load_speed_bounds(self, initial_speed):
         """Update changed bounds; allow bounded recovery from out-of-range odometry."""
@@ -278,7 +306,7 @@ class AcadosTracker:
             if np.any(radii <= 0.0):
                 raise ValueError('Invalid corridor: radii must be positive')
             balls = np.column_stack((centers, radii))
-        parameters = np.empty((self.cfg.H + 1, 10))
+        parameters = np.empty((self.cfg.H + 1, 11))
         parameters[:, :3] = balls
         parameters[:, 3:] = dynamics_parameters(self.cfg)
         self.solver.set_flat('p', parameters.ravel())
@@ -309,6 +337,14 @@ class AcadosTracker:
             self.solver.cost_set(stage_index, 'W', stage_w)
         self.solver.cost_set(self.cfg.H, 'W', terminal_w)
         self._corridor_weights_active = active
+
+    def planned_lateral_accel(self):
+        """Lateral acceleration of the last solution at each controlled step [m/s^2]."""
+        states = self.solver.get_flat('x').reshape(self.cfg.H + 1, -1)[:-1]
+        steer = self.solver.get_flat('u').reshape(self.cfg.H, 2)[:, 1]
+        speed = states[:, 3]
+        return (speed ** 2 * np.tan(steer + self.cfg.STEERING_OFFSET)
+                * self.cfg.STEERING_CURVATURE_GAIN / (self.cfg.WB + self.cfg.UNDERSTEER * speed ** 2))
 
     def _read_controls(self):
         """Reject unusable RTI output rather than retaining last drive command."""

@@ -4,7 +4,7 @@ from unittest.mock import Mock
 
 import numpy as np
 
-from acados_tracker import AcadosTracker
+from acados_tracker import AcadosTracker, GRIP_UNLIMITED
 from controller_config import MPPIConfig
 
 
@@ -27,6 +27,18 @@ class TrackerOutputValidationTest(unittest.TestCase):
     def test_later_steps_keep_the_slew_limit(self):
         with self.assertRaisesRegex(RuntimeError, 'steering slew limit violated: stage=1'):
             self.tracker([.2, -.2, -.2])._read_controls()
+
+    def test_grip_limit_is_loaded_as_a_runtime_bound_on_every_controlled_step(self):
+        for limit, expected in ((3.1, 3.1), (np.inf, GRIP_UNLIMITED)):
+            tracker = self.tracker([0.] * 3)
+            tracker.cfg = MPPIConfig(H=3, MAX_LAT_ACCEL=limit)
+            tracker._load_static_limits()
+            upper = {call.args[0]: call.args[2] for call in tracker.solver.constraints_set.call_args_list
+                     if call.args[1] == 'uh'}
+            np.testing.assert_allclose(upper[0], [expected])
+            for stage in (1, 2):
+                self.assertEqual(upper[stage][-1], expected)
+            self.assertEqual(len(upper[3]), 1)  # terminal: corridor ball only
 
     def test_non_finite_and_out_of_bounds_controls_are_rejected(self):
         for action in ([np.nan, 0.], [0., np.inf], [4., 0.], [-4., 0.], [0., .36], [0., -.36]):

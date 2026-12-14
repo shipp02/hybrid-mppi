@@ -18,7 +18,9 @@ def create_demo(prebuilt_directory=None):
     """Configure matching nonlinear plant and a curved nominal trajectory."""
     cfg = SimpleNamespace(H=20, DT=0.05, WB=0.33, INTEGRATOR='rk4',
                           MIN_ACCEL=-3., MAX_ACCEL=3., MIN_STEER=-0.4189,
-                          MAX_STEER=0.4189, MIN_SPEED=0., MAX_SPEED=6.)
+                          MAX_STEER=0.4189, MIN_SPEED=0., MAX_SPEED=6.,
+                          STEERING_CURVATURE_GAIN=1., STEERING_OFFSET=0.,
+                          UNDERSTEER=0., MAX_LAT_ACCEL=np.inf)
     state, control = ca.SX.sym('state', 4), ca.SX.sym('control', 2)
     plant = ca.Function('bicycle_step', [state, control], [_bicycle_step(ca, state, control, cfg)])
     directory = prebuilt_directory or ROOT.parent / 'acados_generated' / 'demo'
