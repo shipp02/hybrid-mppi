@@ -78,8 +78,9 @@ class Plant:
 
 
 class Planner:
-    def __init__(self, cfg, params, route, laser, seed):
-        self.cfg, self.course, self.laser = cfg, c.make_course(route), laser
+    def __init__(self, cfg, params, route, laser, seed, course_cfg):
+        self.cfg, self.laser = cfg, laser
+        self.course = c.make_course(route, cfg=course_cfg)  # corner speed limits, as on the car
         self.state = c.ControllerState(jax.random.PRNGKey(seed), jnp.zeros((cfg.H, 2)),
                                        jnp.broadcast_to(jnp.array(cfg.U_STD), (cfg.H, 2)))
         settings = c.og.size_grid_for_horizon(
@@ -171,12 +172,12 @@ class CommandPredictor:
 def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=False, route_cost=False,
                history_delay=None):
     plant = Plant(cfg, lag)
-    planner = Planner(cfg, params, route, laser, args.seed)
+    history_cfg = replace(cfg, STEERING_DELAY_S=history_delay or 0.)
+    planner = Planner(cfg, params, route, laser, args.seed, history_cfg)
     tracker_type = RouteTracker if route_cost else AcadosTracker
     tracker = tracker_type(replace(cfg, CORRIDOR_STEER_RATE_WEIGHT=weight),
         max_steer_rate=params['tracker_max_steer_rate'], export_directory=args.solver, generate=generate)
     predictor = CommandPredictor(cfg, args.predict_delay)
-    history_cfg = replace(cfg, STEERING_DELAY_S=history_delay or 0.)
     history = c.SentSteeringHistory(history_cfg.steering_delay_steps, cfg.DT, history_delay or 0.)
     previous, logs = np.zeros(2), []
     # On car dt_cmd measures solve-start minus previous publish, not start-to-start.
