@@ -2,11 +2,13 @@
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from sim_kinematic_corridor import CommandPredictor, LEVER, PERIOD
+from sim_kinematic_corridor import CommandPredictor, LEVER, PERIOD, tracked_command
+from controller_config import MPPIConfig
 
 
 def test_queue_replays_old_command_before_reversal():
@@ -27,3 +29,13 @@ def test_zero_delay_transforms_pf_point_without_extrapolation():
     pose = np.array([1., 2., np.pi/2, 2.])
     result = CommandPredictor(cfg, 0.).forecast(pose, [0., .3], 0.)
     np.testing.assert_allclose(result, [1., 2.-LEVER, np.pi/2, 2.])
+
+
+def test_tracked_command_tracks_the_planned_states():
+    cfg = MPPIConfig(H=3)
+    states = np.arange(16., dtype=float).reshape(4, 4)
+    plan = (states, np.zeros((3, 2)), (np.zeros((4, 2)), np.ones(4)))
+    tracker = Mock(cfg=cfg)
+    tracker.solve.return_value = np.zeros((3, 2))
+    tracked_command(tracker, (0, plan), 0, states[0], np.zeros(2), None)
+    np.testing.assert_allclose(tracker.solve.call_args.kwargs['reference'], states)

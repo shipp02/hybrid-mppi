@@ -124,7 +124,7 @@ class RouteTracker(AcadosTracker):
 def tracked_command(tracker, snapshot, tick, predicted, previous, course):
     origin, plan = snapshot
     states, controls, corridor, _, _ = align_corridor_horizon(*plan, (tick-origin)*PERIOD, tracker.cfg)
-    reference = None
+    reference = states
     if isinstance(tracker, RouteTracker):
         reference = c.build_reference(predicted, course, tracker.cfg).copy()
         reference[:, 3] = states[:, 3]  # preserve MPPI speed targets
