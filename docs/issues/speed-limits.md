@@ -151,3 +151,30 @@ python tools/gym_speed_sweep.py $base --levels 4:2.6                            
 Using the fitted values did not help, and neither did slower corners alone. All nine runs again ran wide leaving a corner while accelerating.
 
 **Not a full test of the fitted model.** Only the MPPI planner has an understeer term and grip limit. The acados tracker, which sends the steering, models `v·gain·tan(δ)/0.33` with neither (`acados_tracker.py::_bicycle_step`). Raising the gain to 1.19 therefore makes it expect more turning: at 3 m/s it expects 1.76 times the fitted car's yaw rate, against 1.62 with the old gain. Hypothesis, not tested: this tracker mismatch is why the planner change does not help. The controller also has no lag term.
+
+### Experiment: understeer and a grip constraint in the acados tracker
+
+Proposed and approved by the user before implementation ("Can't the limit be a constraint?"). `acados_tracker.py` now divides yaw rate by `WB + understeer·v²`, and bounds `|v·r| ≤ max_lat_accel` as a soft constraint from stage 0 on, with the corridor's penalty weights. The shipped solver is regenerated (`python tools/generate_acados_tracker.py --max-speed 6`); the car needs a `colcon` rebuild. Config values are unchanged.
+
+Same sweep as above (4 m/s, corner cap 3.6, seeds 0–2, 45 s), with a freshly generated solver:
+
+```sh
+python tools/gym_speed_sweep.py $base --levels 4:3.6 --controller max_lat_accel=4.0      # current config
+python tools/gym_speed_sweep.py $base --levels 4:3.6 --controller understeer=0.028 max_lat_accel=3.1 steering_curvature_gain=1.19
+python tools/gym_speed_sweep.py --solver "$solver" --seeds 0 1 2 --output "$out" --levels 4:3.6 --controller max_lat_accel=4.0   # stock gym
+python tools/plot_speed_limits.py <old and new seed-0 traces> --paths --output docs/issues/speed-limits/tracker-paths.png
+```
+
+| Car model | Controller values | Old tracker | New tracker | New: peak cross-track [m] | New: rejected ticks |
+|---|---|---|---|---|---|
+| Fitted | current config (`K` 0.012, grip 4.0) | 0/3, 13.6–21.3 s | 0/3, 20.5–38.5 s | 0.50–0.58 | 4–8 |
+| Fitted | fitted (`K` 0.028, grip 3.1, gain 1.19) | 0/3, 15.3–22.1 s | 3/3 | 0.34–0.40 | 0 |
+| Stock gym | current config | not run at grip 4.0 | 3/3 | 0.20–0.30 | 0 |
+
+![Seed 0 paths, old and new tracker](speed-limits/tracker-paths.png)
+
+Planned lateral acceleration stayed at or below the limit in the 99th percentile of every run; one run reached 4.72 against 4.0. In a unit scenario where the corridor cannot be held within the grip limit, the solver splits the violation between the two (2.28 against 2.0).
+
+Limits: the "fitted values" row gives the controller the plant's own model apart from the lag, so it shows the failures came from the model mismatch in this sim, not that the car will now corner cleanly. Cross-track is still above stock gym's. Solve time with the extra constraint was not measured, in particular not on the Jetson.
+
+Tests: with `TRACKER_NATIVE_DIR` set, `test_corridor_objective_is_invariant_to_mppi_control_references` fails both before and after this change (it is skipped by default). `tools/acados_tracking_demo.py` calls `solve` without its required `reference`, also from before.
