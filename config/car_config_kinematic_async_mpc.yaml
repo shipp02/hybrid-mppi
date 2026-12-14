@@ -137,7 +137,6 @@ mppi_node:
     corridor_async: true
     corridor_mpc_rate_hz: 50.0
     corridor_max_shift_steps: 10
-    corridor_continuous_align: true
     # Radius re-evaluation regressed simulated avoidance in some cases.
     corridor_reeval_radii: false
     # Stop on rejected solves; don't re-use an old plan on the car.

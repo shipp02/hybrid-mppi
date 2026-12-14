@@ -271,14 +271,14 @@ class TrackerCorridorTest(unittest.TestCase):
         np.testing.assert_allclose(clamped_c, [[0., 0.], [1., 0.], [1., 0.], [1., 0.]])
         np.testing.assert_allclose(clamped_r, [.4, .3, .3, .3])
 
-    def test_align_corridor_horizon_shifts_and_holds_terminal_ball(self):
+    def test_align_corridor_horizon_starts_nearest_the_car(self):
         cfg = c.MPPIConfig(H=3, DT=0.05, CORRIDOR_MAX_SHIFT_STEPS=2)
         states = np.column_stack((np.arange(4.), np.zeros(4), np.zeros(4), np.full(4, 2.)))
         controls = np.column_stack((np.arange(3.), np.arange(3.) * 0.1))
         centers = states[:, :2]
         radii = np.array([.5, .4, .3, .2])
         shifted_s, shifted_u, (shifted_c, shifted_r), k0, first_invalid = align_corridor_horizon(
-            states, controls, (centers, radii), elapsed_s=0.11, cfg=cfg)
+            states, controls, (centers, radii), np.array([1.8, .1, 0., 2.]), cfg)
         self.assertEqual(k0, 2)
         self.assertIsNone(first_invalid)
         np.testing.assert_allclose(shifted_s[:, 0], [2., 3., 3., 3.])
@@ -512,7 +512,6 @@ class AsyncCorridorTest(unittest.TestCase):
         np.testing.assert_array_equal(submitted.scan_pose, obs.x0[:3])
         self.assertIsNone(submitted.steering_prefix)
         np.testing.assert_array_equal(submitted.previous_control, [0., 0.])
-        np.testing.assert_allclose(solve_args[1][:, 0], [1., 2., 3., 3.])
         self.assertNotIn('dt_cmd', solve_kwargs)
         node._publish_drive.assert_called_once()
         # The speed setpoint still integrates over the real command interval.

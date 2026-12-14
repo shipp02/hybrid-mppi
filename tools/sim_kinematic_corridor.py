@@ -121,19 +121,9 @@ class RouteTracker(AcadosTracker):
                 self.solver.cost_set(stage, 'W', weights)
 
 
-def align_plan(plan, age, car, cfg, align='elapsed'):
-    """Start the plan at its age, at the car (interpolated), or at the planned point nearest it."""
-    if align == 'snap':
-        nearest = np.argmin(np.linalg.norm(plan[0][:, :2]-car[:2], axis=1))
-        age = (nearest+.5)*cfg.DT  # mid-step, so flooring to whole steps returns this index
-    states, controls, corridor, _, _ = align_corridor_horizon(
-        *plan, age, cfg, x0=car, continuous=align == 'nearest')
-    return states, controls, corridor
-
-
-def tracked_command(tracker, snapshot, tick, predicted, previous, course, align='elapsed'):
-    origin, plan = snapshot
-    states, controls, corridor = align_plan(plan, (tick-origin)*PERIOD, predicted, tracker.cfg, align)
+def tracked_command(tracker, snapshot, predicted, previous, course):
+    _, plan = snapshot
+    states, controls, corridor, _, _ = align_corridor_horizon(*plan, predicted, tracker.cfg)
     reference = states
     if isinstance(tracker, RouteTracker):
         reference = c.build_reference(predicted, course, tracker.cfg).copy()
@@ -179,7 +169,7 @@ class CommandPredictor:
 
 
 def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=False, route_cost=False,
-               history_delay=None, align='elapsed'):
+               history_delay=None):
     plant = Plant(cfg, lag)
     planner = Planner(cfg, params, route, laser, args.seed)
     tracker_type = RouteTracker if route_cost else AcadosTracker
@@ -203,7 +193,7 @@ def experiment(cfg, params, route, laser, args, lag, weight, generate, forecast=
         snapshot = planner.latest(tick, pose, predicted)
         if snapshot is not None:
             try:
-                previous = tracked_command(tracker, snapshot, tick, predicted, previous, planner.course, align)
+                previous = tracked_command(tracker, snapshot, predicted, previous, planner.course)
             except (ValueError, RuntimeError) as exc:
                 return np.asarray(logs), f'first rejection at {tick*PERIOD:.2f}s: {exc}'
         logs.append(tracking_sample(pose, route, tick*PERIOD, previous[1]))

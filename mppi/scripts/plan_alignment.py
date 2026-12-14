@@ -1,6 +1,4 @@
-"""Host-side alignment of an MPPI plan and its corridor to the solve time."""
-import math
-
+"""Host-side alignment of an MPPI plan and its corridor to where the car is now."""
 import numpy as np
 
 
@@ -28,34 +26,6 @@ def clamp_corridor_tail(corridor):
     centers[first_invalid:] = centers[first_invalid - 1]
     radii[first_invalid:] = radii[first_invalid - 1]
     return (centers, radii), first_invalid
-
-
-def _project_arc_length(polyline, point):
-    """Project 2D point onto polyline and return (arc_lengths, projected_s)."""
-    diffs = np.diff(polyline, axis=0)
-    ds = np.hypot(diffs[:, 0], diffs[:, 1])
-    s = np.r_[0.0, np.cumsum(ds)]
-    l2 = np.sum(diffs ** 2, axis=1)
-    valid = l2 > 1e-12
-    t = np.zeros_like(l2)
-    t[valid] = np.clip(np.sum((point - polyline[:-1][valid]) * diffs[valid], axis=1) / l2[valid], 0.0, 1.0)
-    proj = polyline[:-1] + t[:, None] * diffs
-    nearest = int(np.argmin(np.linalg.norm(proj - point, axis=1)))
-    return s, float(s[nearest] + t[nearest] * ds[nearest])
-
-
-def _interpolate_horizon(states, controls, centers, radii, t_start, cfg):
-    """Continuously interpolate state, control, and corridor arrays from t_start."""
-    t_grid = np.arange(cfg.H + 1, dtype=float) * cfg.DT
-    t_query = np.minimum(t_start + t_grid, t_grid[-1])
-    unwrapped = align_yaw(states, states[0, 2])
-    interp_states = np.column_stack([np.interp(t_query, t_grid, unwrapped[:, col]) for col in range(4)])
-    interp_centers = np.column_stack([np.interp(t_query, t_grid, centers[:, col]) for col in range(2)])
-    interp_radii = np.interp(t_query, t_grid, radii)
-    t_u = np.arange(cfg.H, dtype=float) * cfg.DT
-    t_u_query = np.minimum(t_start + t_u, t_u[-1])
-    interp_controls = np.column_stack([np.interp(t_u_query, t_u, controls[:, col]) for col in range(2)])
-    return interp_states, interp_controls, interp_centers, interp_radii
 
 
 def grid_clearance_host(points, free_distance, origin_cells, resolution, distance_cap):
@@ -97,40 +67,32 @@ def reevaluate_corridor_radii(centers, radii, grid_snapshot, cfg, *, x0=None, an
     return centers, fresh_radii
 
 
-def align_corridor_horizon(states, controls, corridor, elapsed_s, cfg, *,
-                           x0=None, continuous=False, grid_snapshot=None):
-    """Shift an MPPI plan by elapsed time (discrete or continuous arc-length) and clamp tail."""
+def nearest_plan_step(states, position, max_step):
+    """Index of the planned point nearest the car, searched up to max_step."""
+    distances = np.linalg.norm(states[:max_step + 1, :2] - position, axis=1)
+    return int(np.argmin(distances))
+
+
+def drop_passed_steps(values, count):
+    """Start a horizon array `count` steps later, holding its last value to fill the end."""
+    return np.concatenate((values[count:], np.repeat(values[-1:], count, axis=0)))
+
+
+def align_corridor_horizon(states, controls, corridor, x0, cfg, *, grid_snapshot=None):
+    """Start an MPPI plan at its point nearest the car and clamp the corridor tail."""
     states = np.asarray(states, dtype=float)
     controls = np.asarray(controls, dtype=float)
+    position = np.asarray(x0[:2], dtype=float)
     if states.shape != (cfg.H + 1, 4) or controls.shape != (cfg.H, 2):
         raise ValueError('Invalid tracker state/control horizon dimensions')
-    if not (np.isfinite(states).all() and np.isfinite(controls).all()):
+    if not all(np.isfinite(value).all() for value in (states, controls, position)):
         raise ValueError('Non-finite tracker input')
-    if not math.isfinite(elapsed_s) or elapsed_s < 0.0:
-        raise ValueError('Plan elapsed time must be finite and nonnegative')
     centers, radii = (np.asarray(value, dtype=float) for value in corridor)
     if centers.shape != (cfg.H + 1, 2) or radii.shape != (cfg.H + 1,):
         raise ValueError('Invalid corridor horizon dimensions')
-    max_shift_steps = min(cfg.H - 1, cfg.CORRIDOR_MAX_SHIFT_STEPS)
-    if continuous:
-        t_grid = np.arange(cfg.H + 1, dtype=float) * cfg.DT
-        max_shift_s = max_shift_steps * cfg.DT
-        t_start = min(elapsed_s, max_shift_s)
-        if x0 is not None:
-            s, s_proj = _project_arc_length(states[:, :2], np.asarray(x0[:2], dtype=float))
-            if s[-1] > 1e-4:
-                t_start = float(np.clip(np.interp(s_proj, s, t_grid), 0.0, max_shift_s))
-        k0 = min(math.floor(t_start / cfg.DT), max_shift_steps)
-        if t_start > 0.0:
-            states, controls, centers, radii = _interpolate_horizon(
-                states, controls, centers, radii, t_start, cfg)
-    else:
-        k0 = min(math.floor(elapsed_s / cfg.DT), max_shift_steps)
-        if k0 > 0:
-            states = np.vstack((states[k0:], np.repeat(states[-1:], k0, axis=0)))
-            controls = np.vstack((controls[k0:], np.repeat(controls[-1:], k0, axis=0)))
-            centers = np.vstack((centers[k0:], np.repeat(centers[-1:], k0, axis=0)))
-            radii = np.concatenate((radii[k0:], np.repeat(radii[-1:], k0)))
+    k0 = nearest_plan_step(states, position, min(cfg.H - 1, cfg.CORRIDOR_MAX_SHIFT_STEPS))
+    states, controls, centers, radii = (
+        drop_passed_steps(value, k0) for value in (states, controls, centers, radii))
     if grid_snapshot is not None:
         centers, radii = reevaluate_corridor_radii(centers, radii, grid_snapshot, cfg, x0=x0)
     clamped, first_invalid = clamp_corridor_tail((centers, radii))

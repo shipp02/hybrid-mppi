@@ -1859,9 +1859,7 @@ class MPPI(Node):
         try:
             grid_snap = getattr(snapshot, 'grid_snapshot', None) if self.config.CORRIDOR_REEVAL_RADII else None
             states, controls, corridor, k0, first_invalid = align_corridor_horizon(
-                snapshot.states, snapshot.controls, snapshot.corridor, dt_plan, self.config,
-                x0=planning_x0 if self.config.CORRIDOR_CONTINUOUS_ALIGN or grid_snap is not None else None,
-                continuous=self.config.CORRIDOR_CONTINUOUS_ALIGN,
+                snapshot.states, snapshot.controls, snapshot.corridor, planning_x0, self.config,
                 grid_snapshot=grid_snap,
             )
             with self.profiler.measure('mpc.total'):

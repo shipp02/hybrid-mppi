@@ -64,7 +64,6 @@ class MPPIConfig:
     CORRIDOR_ASYNC: bool = False
     CORRIDOR_MPC_RATE_HZ: float = 50.0
     CORRIDOR_MAX_SHIFT_STEPS: int = 10
-    CORRIDOR_CONTINUOUS_ALIGN: bool = False
     CORRIDOR_REEVAL_RADII: bool = False
     CORRIDOR_FALLBACK_TICKS: int = 0
     COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: optional tighter limit on GRIP_MARGIN * MAX_LAT_ACCEL

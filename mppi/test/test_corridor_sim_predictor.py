@@ -5,10 +5,9 @@ from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
-import pytest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'tools'))
-from sim_kinematic_corridor import CommandPredictor, LEVER, PERIOD, align_plan, tracked_command
+from sim_kinematic_corridor import CommandPredictor, LEVER, PERIOD, tracked_command
 from controller_config import MPPIConfig
 
 
@@ -38,24 +37,5 @@ def test_tracked_command_tracks_the_planned_states():
     plan = (states, np.zeros((3, 2)), (np.zeros((4, 2)), np.ones(4)))
     tracker = Mock(cfg=cfg)
     tracker.solve.return_value = np.zeros((3, 2))
-    tracked_command(tracker, (0, plan), 0, states[0], np.zeros(2), None)
+    tracked_command(tracker, (0, plan), states[0], np.zeros(2), None)
     np.testing.assert_allclose(tracker.solve.call_args.kwargs['reference'], states)
-
-
-def plan_along_x(cfg):
-    states = np.zeros((cfg.H+1, 4))
-    states[:, 0], states[:, 3] = np.arange(cfg.H+1)*.1, 2.
-    controls = np.column_stack((np.arange(cfg.H), np.zeros(cfg.H)))
-    return states, controls, (states[:, :2], np.ones(cfg.H+1))
-
-
-@pytest.mark.parametrize('align, first_x', [
-    ('elapsed', .1),   # one whole step of age, wherever the car is
-    ('nearest', .27),  # interpolated to the car
-    ('snap', .3),      # nearest planned point, unchanged
-])
-def test_alignment_modes_choose_where_the_plan_starts(align, first_x):
-    cfg = MPPIConfig(H=6)
-    car = np.array([.27, 0., 0., 2.])
-    states, _, _ = align_plan(plan_along_x(cfg), 1.2*cfg.DT, car, cfg, align)
-    np.testing.assert_allclose(states[0, 0], first_x)
