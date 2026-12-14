@@ -439,7 +439,8 @@ class AsyncCorridorTest(unittest.TestCase):
         x = np.linspace(0., 5., 20, dtype=np.float32)
         course = np.column_stack((x, np.zeros_like(x), np.zeros_like(x), np.full_like(x, 1.5)))
         planner = c.AsyncCorridorPlanner(
-            state, grid, course, cfg, plan_fn=fake_plan, path_publisher=path_publisher,
+            state, grid, course, cfg, plan_fn=fake_plan, reference_fn=c.build_reference,
+            path_publisher=path_publisher,
             publish_selected=True, publish_corridor=True)
         planner.start()
         try:

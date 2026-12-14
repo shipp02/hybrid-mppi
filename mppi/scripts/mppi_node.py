@@ -1,11 +1,10 @@
 #!/usr/bin/env python3
 from collections import deque
-from dataclasses import dataclass, fields, replace
+from dataclasses import fields, replace
 from controller_config import MPPIConfig
 from functools import partial
 from typing import NamedTuple
 import signal
-import threading
 import time
 
 import jax
@@ -25,10 +24,12 @@ from utils import calc_interpolated_ref_trajectory, calc_interpolated_ref_trajec
 import occupancy_grid as og
 from scan_cache import ScanCache
 from corridor import plan_corridor
+from async_planner import AsyncCorridorPlanner, CorridorPlanSnapshot
+from debug_exports import export_corridor, export_occupancy_grid, export_top_paths
 
 import os
 from nav_msgs.msg import Odometry
-from selected_path_publisher import PathPublisherProcess, PUBLISH_PERIOD
+from selected_path_publisher import PathPublisherProcess
 from stage_profiler import StageProfiler
 from sensor_msgs.msg import LaserScan
 from rclpy.time import Time
@@ -904,52 +905,6 @@ class SentSteeringHistory:
         mid = pose[2] + turn / 2
         pose[:3] += [chord * np.cos(mid), chord * np.sin(mid), turn]
 
-def export_occupancy_grid(path_publisher, grid, last_export, now_ns):
-    """Export raw occupancy cells at debug rate without blocking control."""
-    current = time.monotonic()
-    if last_export is not None and current - last_export < PUBLISH_PERIOD:
-        return last_export
-    path_publisher.occupancy_grid.try_record(
-        *jax.device_get((grid.occ, grid.origin_m)), now_ns)
-    return current
-
-
-def export_corridor(path_publisher, corridor, last_export, now_ns):
-    """Export newest corridor balls at 2 Hz; retain last timestamp on contention."""
-    if corridor is None:
-        return last_export
-    current = now_ns * 1e-9
-    if last_export is not None and current - last_export < PUBLISH_PERIOD:
-        return last_export
-    if path_publisher.corridor.try_record(corridor, now_ns):
-        return current
-    return last_export
-
-
-def export_top_paths(path_publisher, top_paths, last_export, now_ns):
-    """Export top sampled paths at debug rate without blocking control."""
-    if top_paths is None:
-        return last_export
-    current = time.monotonic()
-    if last_export is not None and current - last_export < PUBLISH_PERIOD:
-        return last_export
-    path_publisher.top_paths.try_record(jax.device_get(top_paths), now_ns)
-    return current
-
-
-@dataclass(frozen=True)
-class CorridorPlanSnapshot:
-    """Latest complete MPPI plan snapshot copied to host memory."""
-    states: np.ndarray
-    controls: np.ndarray
-    corridor: tuple
-    plan_mono: float
-    plan_stamp_ns: int
-    sequence: int
-    selection_metrics: object
-    planning_ms: float
-
-
 class AsyncMetricRecorder:
     """Bounded per-window distributions (mean/p90/p95/max) and counters."""
 
@@ -991,129 +946,6 @@ class AsyncMetricRecorder:
         self.tail_clamps = 0
         self.fallbacks = 0
         return '; '.join(parts)
-
-
-class AsyncCorridorPlanner:
-    """Single background MPPI thread publishing latest-only copied plan snapshots."""
-
-    def __init__(self, control_state, grid, course, cfg, *, plan_fn=None,
-                 path_publisher=None, publish_selected=False, publish_grid=False,
-                 publish_corridor=False, publish_top_paths=False):
-        self.control_state = control_state
-        self.grid = grid
-        self.course = course
-        self.cfg = cfg
-        self._plan_fn = corridor_control_step if plan_fn is None else plan_fn
-        self._path_publisher = path_publisher
-        self._publish_selected = publish_selected
-        self._publish_grid = publish_grid
-        self._publish_corridor = publish_corridor
-        self._publish_top_paths = publish_top_paths
-        self._last_grid_export = None
-        self._last_corridor_export = None
-        self._last_top_export = None
-
-        self._condition = threading.Condition()
-        self._pending = None
-        self._latest_plan = None
-        self._error = None
-        self._stop = False
-        self._sequence = 0
-        self._last_plan_mono = None
-        self._thread = threading.Thread(
-            target=self._run, name='mppi_async_planner', daemon=True)
-
-    def start(self):
-        if not self._thread.is_alive():
-            self._thread.start()
-
-    def submit(self, observation, scan_pose, now_ns):
-        """Queue latest observation without blocking; preserve unconsumed reset flags."""
-        pose_copy = np.asarray(scan_pose, dtype=np.float32).copy()
-        with self._condition:
-            if self._pending is not None and bool(self._pending[0].reset) and not bool(observation.reset):
-                observation = observation._replace(reset=np.bool_(True))
-            self._pending = (observation, pose_copy, int(now_ns))
-            self._condition.notify()
-
-    def latest_plan(self):
-        """Return newest completed plan snapshot, or raise if the planner failed."""
-        with self._condition:
-            if self._error is not None:
-                raise self._error
-            return self._latest_plan
-
-    def stop(self, timeout=2.0):
-        with self._condition:
-            self._stop = True
-            self._condition.notify_all()
-        if self._thread.is_alive():
-            self._thread.join(timeout=timeout)
-
-    def _run(self):
-        while True:
-            with self._condition:
-                while not self._stop and self._pending is None:
-                    self._condition.wait()
-                if self._stop:
-                    return
-                item = self._pending
-                self._pending = None
-            try:
-                snapshot = self._step_once(*item)
-            except Exception as exc:  # propagate to main command authority on next read
-                with self._condition:
-                    self._error = exc
-                    self._stop = True
-                return
-            with self._condition:
-                self._latest_plan = snapshot
-
-    def _step_once(self, observation, scan_pose, now_ns):
-        plan_start = time.monotonic()
-        elapsed = (
-            float(observation.elapsed)
-            if self._last_plan_mono is None
-            else float(np.clip(plan_start - self._last_plan_mono, 0.0, self.cfg.DT))
-        )
-        planning = observation._replace(elapsed=np.float32(elapsed))
-        with self._condition:
-            course = self.course
-        reference = build_reference(planning.x0, course, self.cfg)
-        result, nominal, corridor = self._plan_fn(
-            self.control_state, planning, reference, self.grid, self.cfg,
-            scan_pose, export_top_paths=self._publish_top_paths)
-        states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
-        self.control_state, self.grid = result.state, result.grid
-        self._last_plan_mono = plan_start
-        self._record_visualizations(states, corridor_host, result.top_paths, now_ns)
-        self._sequence += 1
-        planning_ms = (time.monotonic() - plan_start) * 1e3
-        return CorridorPlanSnapshot(
-            np.asarray(states, dtype=float),
-            np.asarray(controls, dtype=float),
-            tuple(np.asarray(part, dtype=float) for part in corridor_host),
-            plan_start,
-            now_ns,
-            self._sequence,
-            result.selection_metrics,
-            planning_ms,
-        )
-
-    def _record_visualizations(self, states, corridor, top_paths, now_ns):
-        if self._path_publisher is None:
-            return
-        if self._publish_grid:
-            self._last_grid_export = export_occupancy_grid(
-                self._path_publisher, self.grid, self._last_grid_export, now_ns)
-        if self._publish_corridor:
-            self._last_corridor_export = export_corridor(
-                self._path_publisher, corridor, self._last_corridor_export, now_ns)
-        if self._publish_selected:
-            self._path_publisher.history.try_record(states[:, :2], now_ns)
-        if self._publish_top_paths:
-            self._last_top_export = export_top_paths(
-                self._path_publisher, top_paths, self._last_top_export, now_ns)
 
 
 class MPPI(Node):
@@ -1508,6 +1340,8 @@ class MPPI(Node):
                 self.grid,
                 self.course,
                 self.config,
+                plan_fn=corridor_control_step,
+                reference_fn=build_reference,
                 path_publisher=getattr(self, 'path_publisher', None),
                 publish_selected=self.publish_selected_paths_enabled,
                 publish_grid=self.publish_occupancy_grid_enabled,
