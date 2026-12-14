@@ -1,0 +1,7 @@
+delay_s,seed,status,survived_s,rms_cte_m,peak_cte_m,peak_heading_deg,rms_steer_step_rad,mean_speed_mps,peak_speed_mps
+0.0,0,completed,29.97,0.079,0.22,21.0,0.0087,2.39,2.88
+0.0,1,completed,29.97,0.07,0.177,21.8,0.0082,2.41,2.93
+0.0,2,completed,29.97,0.072,0.208,24.3,0.0085,2.38,2.93
+0.15,0,completed,29.97,0.085,0.223,24.0,0.0084,2.33,2.85
+0.15,1,completed,29.97,0.08,0.22,26.7,0.0089,2.36,2.91
+0.15,2,completed,29.97,0.085,0.225,21.9,0.008,2.33,2.92

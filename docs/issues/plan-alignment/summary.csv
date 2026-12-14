@@ -1,0 +1,19 @@
+delay_s,seed,mode,status,survived_s,common_window_s,rms_cte_m,peak_cte_m,peak_heading_deg,rms_steer_step_rad,mean_speed_mps
+0.0,0,elapsed,first rejection at 13.18s: Invalid corridor: non-positive radius at horizon start,13.15,13.15,0.111,0.42,25.8,0.05,2.44
+0.0,0,nearest,completed,29.97,13.15,0.085,0.279,24.1,0.0065,2.51
+0.0,0,snap,completed,29.97,13.15,0.076,0.289,23.2,0.0073,2.52
+0.0,1,elapsed,first rejection at 21.49s: Invalid corridor: non-positive radius at horizon start,21.46,21.46,0.122,0.487,29.9,0.0395,2.56
+0.0,1,nearest,completed,29.97,21.46,0.091,0.352,29.9,0.0063,2.63
+0.0,1,snap,completed,29.97,21.46,0.09,0.367,29.2,0.0059,2.65
+0.0,2,elapsed,first rejection at 21.60s: Invalid corridor: non-positive radius at horizon start,21.57,21.57,0.111,0.51,33.2,0.0346,2.54
+0.0,2,nearest,completed,29.97,21.57,0.1,0.324,29.6,0.0065,2.63
+0.0,2,snap,completed,29.97,21.57,0.091,0.348,29.1,0.0069,2.64
+0.15,0,elapsed,first rejection at 21.33s: Invalid corridor: non-positive radius at horizon start,21.3,21.3,0.102,0.326,31.1,0.0399,2.55
+0.15,0,nearest,completed,29.97,21.3,0.094,0.343,29.1,0.0065,2.63
+0.15,0,snap,completed,29.97,21.3,0.09,0.344,28.9,0.0067,2.64
+0.15,1,elapsed,first rejection at 12.80s: Invalid corridor: non-positive radius at horizon start,12.77,12.77,0.091,0.306,25.4,0.0326,2.44
+0.15,1,nearest,completed,29.97,12.77,0.081,0.311,25.2,0.0064,2.53
+0.15,1,snap,completed,29.97,12.77,0.078,0.293,23.1,0.0076,2.54
+0.15,2,elapsed,first rejection at 12.85s: Invalid corridor: non-positive radius at horizon start,12.82,12.82,0.104,0.367,26.0,0.043,2.44
+0.15,2,nearest,completed,29.97,12.82,0.084,0.224,23.3,0.0067,2.54
+0.15,2,snap,completed,29.97,12.82,0.077,0.236,22.0,0.0071,2.54

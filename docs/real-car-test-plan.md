@@ -8,7 +8,7 @@ This test plan covers the configurations that are implemented and runnable in th
 
 > [!WARNING]
 > **MPPI (side-slip) + acados MPC on a separate thread is NOT supported in the current codebase.**
-> `mppi/scripts/mppi_node.py` explicitly rejects `dynamics: dynamic` with `tracker: acados` (`dynamic MPPI requires tracker:=none; acados assumes zero sideslip`). The prebuilt solver in `mppi/generated/acados_tracker/` uses a 6-state zero-sideslip kinematic bicycle, and `mppi/scripts/acados_dynamic_bicycle.py` is a standalone CasADi dynamics prototype not yet wired into `acados_tracker.py`, `generate_acados_tracker.py`, or `mppi_node.py`.
+> `mppi/scripts/mppi_node.py` explicitly rejects `dynamics: dynamic` with `tracker: acados` (`dynamic MPPI requires tracker:=none; acados assumes zero sideslip`). The prebuilt solver in `mppi/generated/acados_tracker/` uses a 6-state zero-sideslip kinematic bicycle.
 
 ---
 

@@ -1,0 +1,7 @@
+delay_s,seed,status,survived_s,rms_cte_m,peak_cte_m,peak_heading_deg,rms_steer_step_rad,mean_speed_mps,peak_speed_mps
+0.0,0,first rejection at 7.05s: Invalid corridor: non-positive radius at horizon start,7.02,0.079,0.246,11.7,0.0617,3.03,4.0
+0.0,1,first rejection at 7.21s: acados solve failed: status 4,7.18,0.073,0.226,33.0,0.0236,3.05,4.0
+0.0,2,first rejection at 7.05s: Invalid corridor: non-positive radius at horizon start,7.02,0.071,0.215,11.8,0.0491,3.04,4.0
+0.15,0,first rejection at 7.02s: acados solve failed: status 4,6.99,0.08,0.231,11.7,0.0274,3.06,4.0
+0.15,1,first rejection at 6.86s: Invalid corridor: non-positive radius at horizon start,6.83,0.069,0.213,11.7,0.011,3.05,4.0
+0.15,2,first rejection at 6.86s: Invalid corridor: non-positive radius at horizon start,6.83,0.066,0.198,11.7,0.01,3.05,4.0
