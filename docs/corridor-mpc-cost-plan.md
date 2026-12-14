@@ -4,7 +4,7 @@ Status: proposed; documentation only. No controller behavior changed.
 
 ## Goal
 
-Follow the MPPI-IPDDP structure (Kim et al., arXiv:2208.02439): let MPPI select
+Follow the MPPI-plus-smoothing structure inspired by Kim et al. (arXiv:2208.02439), with acados as the smoother: let MPPI select
 a route and construct a clearance corridor, and let the `acados` MPC smooth
 controls inside that corridor without tracking MPPI's acceleration or steering
 references (`a_mppi`, `delta_mppi`).
@@ -90,7 +90,7 @@ No `acados` solver regeneration is required for Phase 1.
 
 Only run this phase if Phase 1 stalls or loses progress relative to baseline.
 Instead of a linear forward-progress reward (`EXTERNAL` cost, tangent
-approximation, or an explicit contouring state `s`), follow MPPI-IPDDP's
+approximation, or an explicit contouring state `s`), follow a
 quadratic terminal goal cost using the existing `cost_y_expr_e` `[x, y, yaw, v]`
 residuals:
 
