@@ -150,6 +150,94 @@ No ROS build, node exchange, on-car latency, or trajectory experiment performed.
 User requests no broad test expansion; ROS checklist is build + one smoke test +
 stationary launch/reset check.
 
+## ROS smoke-test follow-up: service handle property collision
+
+User reports the car-side command
+`python -m pytest -q -rs mppi/test/test_lap_adapter_ros.py` reaches adapter
+construction but fails with:
+`AttributeError: property 'services' of 'LapAdapterNode' object has no setter`.
+Evidence is the supplied traceback; no rosbag or runtime data used.
+`LapAdapterNode._create_services` assigned handles to `self.services`, colliding
+with the read-only `rclpy.node.Node.services` property. Renamed storage to
+`self._lap_services`. Added a ROS-free regression with a read-only base-class
+`services` property and verified all four handles are retained without assigning
+that property.
+
+Validation command:
+`../../venv/bin/python -m pytest -q -rs mppi/test/test_lap_adapter_transport.py mppi/test/test_lap_adapter_ros.py`
+returned **9 passed, 1 skipped in 3.78s**. ROS smoke test remains skipped locally
+because ROS/generated messages are unavailable. Car-side rerun required; this
+fix does not establish successful ROS initialization or driving readiness.
+No trajectory experiment performed; no trajectory data or plot available.
+
+## Follow-up: timings after process split
+
+User asks: “Are these timings better?” Evidence: supplied console summaries at
+ROS timestamps 1796778584–1796778587; no rosbag, raw samples, trajectory, loaded
+parameters or hardware telemetry supplied. First and last stage lines are
+truncated. Compared supplied complete windows with earlier report above; no
+new runtime experiment or analysis command run. These are unmatched windows,
+not a controlled before/after benchmark.
+
+| Mean (ms) | Earlier windows | New complete windows |
+| --- | --- | --- |
+| MPC period | 70.64, 102.69, 55.66 | 32.59, 30.17, 30.68 |
+| Tracker total | 18.95, 35.55, 16.50 | 16.97, 15.41; preceding partial window 22.28 |
+| Broader MPC path before metrics | 40.63, 58.00, 29.96 | 21.91, 21.27, 21.51 |
+| Host metrics | 8.21, 11.55, 7.02 | 1.13, 1.05; preceding partial window 0.65 |
+| Planner computation | 93.80, 89.04, 79.94 | 81.95, 83.58, 90.49 |
+
+Summary plot of reported mean MPC intervals (ms); windows are not paired:
+
+```mermaid
+xychart-beta
+    title "Reported mean MPC interval (ms): unmatched windows"
+    x-axis [Old1, Old2, Old3, New1, New2, New3]
+    y-axis "ms" 0 --> 110
+    bar [70.64, 102.69, 55.66, 32.59, 30.17, 30.68]
+```
+
+Interpretation: command cadence and metric overhead improved substantially in
+these samples; planner computation has not clearly improved. New mean MPC
+intervals imply roughly 31–33 Hz, below requested 50 Hz. New control latency
+means are 22.35–23.08 ms; 64/99 reported ticks exceed 20 ms. MPC period p95 is
+42.05–55.30 ms, maxima 59.45–78.05 ms. Lap telemetry means are 0.39–0.88 ms
+across supplied stage windows, with a 6.95 ms maximum: small on average, not
+zero-cost.
+
+Plan-age means remain 124.66–147.02 ms and supplied p95 values 167.90–188.86 ms.
+The explicit rejection `Corridor plan age 0.208s exceeds 0.200s limit` shows
+stale-plan stops remain. Successful-tick summaries do not include every rejected
+plan age; their maxima below 200 ms do not contradict that rejection. Fallback
+counts do not establish reused drive commands; configured fallback ticks are
+zero. No evidence of driving readiness from these summaries.
+
+Next: capture full logs/bag and compare a stationary repeat with selected-path
+publication disabled (currently enabled), holding other settings fixed. Check
+CPU/power/thermal telemetry and planner stage timing before attributing residual
+jitter to GIL or solver load. Do not relax stale-plan safety limits to hide stops.
+No trajectory plot possible without trajectory data; plot above visualizes only
+provided timing summaries.
+
+## Follow-up: first lap reaches maximum speed
+
+User reports: “It's going to max_speed on the first lap itself”. No bag or
+active-course/command samples supplied; cannot determine where along the route
+this happens. Source inspection of `compute_speed_profile` in
+`mppi/scripts/lap_adapter.py` shows initial speeds use
+`min(max_speed, sqrt(initial_alat / abs(smoothed_curvature)))`, followed by
+closed-loop acceleration/braking constraints. `initial_alat` limits lateral
+acceleration, not straight-line speed or longitudinal acceleration. With preset
+`initial_alat=1.5` and `max_speed=3.0`, curvature at or below approximately
+0.167 1/m (radius at least 6 m) permits reaching the hard speed cap, subject to
+braking/acceleration constraints. Manual proposal approval does not prevent
+this: initial profile already allows it. Current design has no separate
+lap-dependent straight-line speed ceiling. Lowering `initial_alat` mainly
+reduces corner speeds; lowering `max_speed` limits every lap, not only lap one.
+For conservative initial testing, lower YAML `max_speed` and restart. A distinct
+initial lap speed cap with approved increments would require implementation.
+No runtime experiment performed; no trajectory data available for a plot.
+
 ## Next controlled checks
 
 Capture loaded ROS parameters, exact solver/build version, odometry arrival

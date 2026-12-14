@@ -6,7 +6,7 @@ from pathlib import Path
 import sys
 from types import SimpleNamespace
 import unittest
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 import uuid
 
 import numpy as np
@@ -37,7 +37,8 @@ def load_node():
     path = SCRIPTS / 'lap_adapter_node.py'
     tree = ast.parse(path.read_text(), filename=str(path))
     tree.body = [item for item in tree.body if isinstance(item, ast.ClassDef)]
-    namespace = dict(Node=object, np=np, deepcopy=deepcopy, replace=replace,
+    node_base = type('RosNodeStub', (), {'services': property(lambda self: ())})
+    namespace = dict(Node=node_base, np=np, deepcopy=deepcopy, replace=replace,
                      uuid=uuid, Path=Path, decode_waypoints=decode_waypoints,
                      set_waypoints=set_waypoints, LapAdapter=LapAdapter,
                      MapDistanceField=Mock(), fit_quintic_spline=fit_quintic_spline,
@@ -61,6 +62,15 @@ class LapTransportTest(unittest.TestCase):
         node.get_clock.return_value.now.return_value.to_msg.return_value = SimpleNamespace(sec=0, nanosec=0)
         node._save_csv = Mock()
         return node
+
+    def test_service_handles_do_not_shadow_ros_services_property(self):
+        node = self.node()
+        node.create_service = Mock(side_effect=lambda *args: Mock())
+        with patch.dict(LapNode._create_services.__globals__, Trigger=object, SetBool=object):
+            node._create_services()
+        self.assertEqual(node.create_service.call_count, 4)
+        self.assertEqual(len(node._lap_services), 4)
+        self.assertEqual(node.services, ())
 
     def test_csv_column_order_and_validation(self):
         message = course()
