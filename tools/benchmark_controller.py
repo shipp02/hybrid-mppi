@@ -56,8 +56,6 @@ def load_config(path):
         values[field.name] = controller.config_value(name, field.default,
                                                      params.get(name, field.default))
     cfg = controller.MPPIConfig(**values)
-    if cfg.DYNAMICS != 'kinematic':
-        raise SystemExit('The corridor benchmark requires kinematic dynamics.')
     return params, cfg
 
 

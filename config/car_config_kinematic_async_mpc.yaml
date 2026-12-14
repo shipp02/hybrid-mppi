@@ -109,7 +109,6 @@ mppi_node:
     max_accel: 3.0
 
     # ------------------------------------------------------------ vehicle model (kinematic)
-    dynamics: kinematic
     # MPPI understeer and yaw-rate grip cap; acados dynamics remain unchanged.
     understeer: 0.012
     max_lat_accel: 4.0         # hard lateral acceleration limit [m/s^2]

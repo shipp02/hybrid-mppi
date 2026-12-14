@@ -23,7 +23,7 @@ def load_controller():
     tree = ast.parse(path.read_text(), filename=str(path))
     allowed = {'collections', 'dataclasses', 'functools', 'typing', 'time', 'threading',
                'jax', 'jax.numpy', 'numpy', 'utils', 'occupancy_grid', 'controller_config',
-               'dynamic_bicycle', 'selected_path_publisher', 'os',
+               'selected_path_publisher', 'os',
                'corridor', 'stage_profiler'}
     tree.body = [node for node in tree.body
                  if isinstance(node, (ast.FunctionDef, ast.ClassDef))
@@ -169,54 +169,6 @@ class DeviceSelectionTest(unittest.TestCase):
         with patch.object(jax, 'devices', return_value=[]):
             with self.assertRaisesRegex(RuntimeError, 'No JAX gpu devices'):
                 node._configure_device()
-
-
-class DynamicFeasibilityAndEnvelopeCostTest(unittest.TestCase):
-    def setUp(self):
-        self.cfg = controller.MPPIConfig(
-            DYNAMICS='dynamic', H=5, T=6, MAX_SPEED=3.0, MAX_SIDESLIP=0.05,
-            ENVELOPE_WEIGHT=100.0,
-        )
-        self.grid = controller.og.OccupancyGrid.create(
-            width=2.0, height=2.0, resolution=0.2,
-            num_beams=21, distance_cap=0.2, inflation_radius=0.1)
-        x = np.linspace(0, 5, 51, dtype=np.float32)
-        course = controller.make_course(np.column_stack((x, x * 0, x * 0, x * 0 + 2.0)))
-        self.x0 = jnp.array([0., 0., 0., 2.0, 0.5, 0., 0., 2.0])  # beta ~ 0.245 > 0.05
-        self.ref = controller.build_reference(self.x0, course, self.cfg)
-
-    def test_total_cost_includes_envelope_penalty(self):
-        U = jnp.zeros((self.cfg.H, self.cfg.NU))
-        X = controller.simulate(self.x0, U, self.cfg)
-        parts = controller.cost_components(X, U, self.ref, self.cfg, self.grid)
-        self.assertGreater(float(jnp.sum(parts['envelope'])), 0.0)
-        no_env_cfg = controller.replace(self.cfg, ENVELOPE_WEIGHT=0.0)
-        parts_no_env = controller.cost_components(X, U, self.ref, no_env_cfg, self.grid)
-        np.testing.assert_allclose(
-            controller.total_cost(parts) - controller.total_cost(parts_no_env),
-            parts['envelope'], rtol=1e-5, atol=1e-5)
-
-    def test_disable_flag_skips_hard_feasibility_bounds(self):
-        obs = controller.ControlObservation(
-            self.x0, jnp.full((21,), 3.), jnp.float32(0.05), jnp.bool_(False))
-        state = controller.ControllerState(
-            jax.random.PRNGKey(0),
-            jnp.zeros((self.cfg.H, self.cfg.NU)),
-            jnp.broadcast_to(jnp.array(self.cfg.U_STD), (self.cfg.H, self.cfg.NU)))
-
-        strict_res = controller.control_step(state, obs, self.ref, self.grid, self.cfg)
-        self.assertFalse(bool(strict_res.feasible))
-
-        soft_cfg = controller.replace(self.cfg, DYNAMIC_FEASIBILITY_CHECK=False)
-        soft_res = controller.control_step(state, obs, self.ref, self.grid, soft_cfg)
-        self.assertTrue(bool(soft_res.feasible))
-        self.assertFalse(bool(soft_res.selection_metrics[3]))  # fallback_used
-
-        bad_state = state._replace(U=jnp.full((self.cfg.H, self.cfg.NU), jnp.nan))
-        bad_out = controller.select_control_outputs(
-            controller.OptimizationResult(bad_state, None, None),
-            obs, self.ref, self.grid, soft_cfg, export_path=False)
-        self.assertFalse(bool(bad_out.feasible))
 
 
 class ScanCallbackStartupTest(unittest.TestCase):

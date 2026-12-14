@@ -25,7 +25,6 @@ from utils import calc_interpolated_ref_trajectory, calc_interpolated_ref_trajec
 import occupancy_grid as og
 from scan_cache import ScanCache
 from corridor import plan_corridor
-import dynamic_bicycle as db
 
 import os
 from nav_msgs.msg import Odometry
@@ -38,19 +37,14 @@ from ament_index_python.packages import get_package_prefix, get_package_share_di
 
 
 def measured_state(msg, cfg):
-    """Decode Odometry; dynamic mode requires COM/body-frame twist (ROS contract)."""
+    """Decode Odometry into [x, y, yaw, speed]."""
     position = msg.pose.pose.position
     q = msg.pose.pose.orientation
     velocity = msg.twist.twist.linear
     yaw = np.arctan2(2.0 * (q.w * q.z + q.x * q.y),
                      1.0 - 2.0 * (q.y * q.y + q.z * q.z))
-    if cfg.DYNAMICS == 'dynamic':
-        if not msg.child_frame_id:
-            raise ValueError('dynamic odometry requires a body/COM child_frame_id')
-        motion = [velocity.x, velocity.y, msg.twist.twist.angular.z]
-    else:
-        motion = [np.hypot(velocity.x, velocity.y)]
-    return np.array([position.x, position.y, yaw, *motion], dtype=np.float64)
+    speed = np.hypot(velocity.x, velocity.y)
+    return np.array([position.x, position.y, yaw, speed], dtype=np.float64)
 
 
 def turning_length(v, cfg):
@@ -102,8 +96,6 @@ def step(x, u, cfg):
     """
     Discretized dynamics F(x, u): the state after DT, holding u constant
     """
-    if cfg.DYNAMICS == 'dynamic':
-        return db.step(x, u, cfg)
     applied = limit_kinematic_acceleration(x, u, cfg)
     if cfg.INTEGRATOR == "rk4":
         return step_rk4(x, applied, cfg)
@@ -156,7 +148,7 @@ def simulate(x0, U, cfg, steering_prefix=None):
         return next_state, next_state
 
     applied = apply_steering_delay(U, steering_prefix, cfg.steering_delay_steps)
-    use_lever = cfg.POSE_FORWARD_OFFSET != 0.0 and cfg.DYNAMICS == 'kinematic'
+    use_lever = cfg.POSE_FORWARD_OFFSET != 0.0
     start = _pose_to_axle(x0, cfg.POSE_FORWARD_OFFSET) if use_lever else x0
     _, states = jax.lax.scan(f, start, applied)
     trajectory = jnp.concatenate((start[jnp.newaxis, :], states), axis=0)
@@ -194,13 +186,6 @@ def trajectory_to_car_frame(ref_traj, x, y, yaw):
     )
 
 
-def rollout_speed(X, cfg):
-    """Scalar forward speed magnitude along a trajectory."""
-    if cfg.DYNAMICS == 'dynamic':
-        return jnp.hypot(X[:, 3], X[:, 4])
-    return jnp.abs(X[:, 3])
-
-
 def lateral_acceleration(speed, steer, cfg):
     """Kinematic lateral acceleration v^2 * tan(delta + offset) * gain / WB."""
     return (speed ** 2) * jnp.tan(steer + cfg.STEERING_OFFSET) * cfg.STEERING_CURVATURE_GAIN / cfg.WB
@@ -229,7 +214,7 @@ def _scale_steer_for_cost(speed, steer, cfg):
 
 def _steering_cost_terms(X, U, ref, cfg, previous_control=None):
     """Compute effective steering input, previous step, and optional grip-limit hinge."""
-    speeds = rollout_speed(X, cfg)
+    speeds = jnp.abs(X[:, 3])
     mid_speed = 0.5 * (speeds[:-1] + speeds[1:])
     if cfg.LAT_ACCEL_COST_REF_SPEED > 0.0:
         # Scale R/Rd by reference speed so MPPI cannot cheapen straight-line steering by slowing.
@@ -250,8 +235,7 @@ def _steering_cost_terms(X, U, ref, cfg, previous_control=None):
 
 def cost_components(X, U, ref, cfg, grid, previous_control=None):
     """Per-timestep objective terms shared by optimization and diagnostics."""
-    tracked = db.tracking_state(X, cfg) if cfg.DYNAMICS == 'dynamic' else X
-    error = tracked[1:] - ref[1:]
+    error = X[1:] - ref[1:]
 
     yaw_error = jnp.arctan2(
         jnp.sin(error[:, 2]),
@@ -315,18 +299,14 @@ def cost_components(X, U, ref, cfg, grid, previous_control=None):
         axis=1
     )
 
-    envelope_cost = 0.
-    if cfg.DYNAMICS == 'dynamic':
-        envelope_cost = cfg.ENVELOPE_WEIGHT * jnp.sum(db.envelope_excess(X[1:], cfg) ** 2, axis=1)
     return dict(tracking=state_cost, control=input_cost,
                 control_change=input_difference_cost, obstacle=obs_block_cost,
-                clearance=clearance_cost,
-                envelope=jnp.broadcast_to(envelope_cost, state_cost.shape))
+                clearance=clearance_cost)
 
 
 def total_cost(parts):
     return (parts['tracking'] + parts['control'] + parts['control_change'] + parts['obstacle']
-            + parts['clearance'] + parts['envelope'])
+            + parts['clearance'])
 
 
 class TopPaths(NamedTuple):
@@ -388,20 +368,6 @@ def sample_controls(key, U, U_std, cfg, steer_scale=None):
         hi = jnp.minimum(upper, U + jnp.sqrt(3.0) * U_std)
         return lo + jax.scipy.stats.norm.cdf(z) * (hi - lo)
     return jnp.clip(U + z * U_std, lower, upper)
-
-
-def select_feasible_controls(U, samples, trajectories, costs, x0, cfg):
-    """Recheck weighted mean: nonlinear feasibility is not preserved by averaging."""
-    nominal = simulate(x0, U, cfg)
-    mean_ok = db.trajectory_is_feasible(nominal, U, cfg)
-    sample_ok = jax.vmap(db.trajectory_is_feasible, in_axes=(0, 0, None))(
-        trajectories, samples, cfg)
-    score = jnp.where(sample_ok, jnp.sum(costs, axis=1), jnp.inf)
-    best = samples[jnp.argmin(score)]
-    braking = jnp.tile(jnp.array([cfg.MIN_ACCEL, 0.]), (cfg.H, 1))
-    alternative = jnp.where(jnp.any(sample_ok), best, braking)
-    selected = jnp.where(mean_ok, U, alternative)
-    return selected, ~mean_ok
 
 
 def mppi_weights(S, cfg, mask=None):
@@ -510,7 +476,7 @@ def build_mode_proposals(U, cfg, steer_scale=None):
 
 def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
                          steer_scale=None, previous_control=None):
-    """One MPPI pass for one proposal, with existing fallback/braking behavior."""
+    """One MPPI pass for one proposal, with one-side fallback and braking."""
     U_samples = sample_rollout_controls(key, U, U_std, x0, cfg, steer_scale=steer_scale)
 
     # 2. Simulate: roll out all T sequences from x0
@@ -519,8 +485,6 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
     parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
         X_samples, U_samples, ref, cfg, grid, previous_control)
     C = total_cost(parts)
-    if cfg.DYNAMICS == 'dynamic':
-        C = jnp.nan_to_num(C, nan=1e6, posinf=1e6, neginf=1e6)
     S = jnp.flip(jnp.cumsum(jnp.flip(C, axis=1), axis=1), axis=1)
 
     # 4. Weight: normalize S[:, t] to [0, 1] over the samples, then softmax
@@ -528,17 +492,10 @@ def mppi_update_proposal(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=N
 
     # 5. Update: U_new[t] = sum_k w[k, t] * u_k[t]
     U_new = jnp.sum(weights[:, :, jnp.newaxis] * U_samples, axis=0)
-    if cfg.DYNAMICS == 'dynamic':
-        if cfg.DYNAMIC_FEASIBILITY_CHECK:
-            U_new, fallback_used = select_feasible_controls(
-                U_new, U_samples, X_samples, C, x0, cfg)
-        else:
-            fallback_used = jnp.bool_(False)
-    else:
-        U_new, weights, fallback_used = pass_on_one_side(
-            U_new, weights, U_samples, X_samples, S, C, parts['obstacle'], ref, x0, cfg,
-            grid, steering_prefix)
-        U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix)
+    U_new, weights, fallback_used = pass_on_one_side(
+        U_new, weights, U_samples, X_samples, S, C, parts['obstacle'], ref, x0, cfg,
+        grid, steering_prefix)
+    U_new = brake_before_collision(U_new, x0, cfg, grid, steering_prefix)
 
     # Bonus: covariance update, Sigma_t = sum_k w[k, t] (u_k[t] - U_t)(u_k[t] - U_t)^T.
     # The truncated sampler draws each input independently, so it keeps the
@@ -576,11 +533,10 @@ def select_mode_plan(updates, x0, ref, cfg, grid, steering_prefix=None, previous
     parts = jax.vmap(cost_components, in_axes=(0, 0, None, None, None, None))(
         trajectories, controls, ref, cfg, grid, previous_control)
     scores = jnp.sum(total_cost(parts), axis=1)
-    if cfg.DYNAMICS == 'kinematic':
-        # Preserve existing preference for fewer blocked steps, including when
-        # every proposal starts inside an inflated obstacle zone.
-        blocked = jnp.sum(parts['obstacle'] > 0, axis=1)
-        scores = jnp.where(blocked == jnp.min(blocked), scores, jnp.inf)
+    # Prefer fewer blocked steps, including when every proposal starts inside an
+    # inflated obstacle zone.
+    blocked = jnp.sum(parts['obstacle'] > 0, axis=1)
+    scores = jnp.where(blocked == jnp.min(blocked), scores, jnp.inf)
     return jnp.argmin(scores)
 
 
@@ -610,7 +566,7 @@ def mppi_update(key, U, U_std, x0, ref, cfg, grid, *, steering_prefix=None,
         raise ValueError('three-mode MPPI requires num_samples >= 3')
     if cfg.EXPLORE_LAT_ACCEL > 0.0:
         nominal = simulate(x0, U, cfg, steering_prefix)
-        steer_scale = steering_exploration_scale(rollout_speed(nominal[:-1], cfg), cfg)
+        steer_scale = steering_exploration_scale(jnp.abs(nominal[:-1, 3]), cfg)
     else:
         steer_scale = None
     proposals = build_mode_proposals(U, cfg, steer_scale=steer_scale)
@@ -666,7 +622,6 @@ class ControlResult(NamedTuple):
     grid: og.OccupancyGrid
     action: jax.Array
     path_xy: jax.Array | None
-    feasible: jax.Array = True
     top_paths: TopPaths | None = None
     selection_metrics: jax.Array | None = None
     reference: jax.Array | None = None
@@ -770,7 +725,7 @@ def prepare_warm_start(state, observation, cfg):
 def build_reference(x0, course, cfg):
     """Build a speed-ramped world-frame reference on host with fixed shape (H+1, 4)."""
     x0_arr = np.asarray(x0, dtype=np.float64)
-    v0 = float(np.hypot(x0_arr[3], x0_arr[4]) if cfg.DYNAMICS == 'dynamic' else x0_arr[3])
+    v0 = float(x0_arr[3])
     waypoints = np.asarray(course.waypoints if isinstance(course, Course) else course,
                            dtype=np.float64)
     cx, cy, cyaw, cv = waypoints.T
@@ -794,20 +749,13 @@ def optimize_controls(state, observation, reference, grid, cfg, export_top_paths
 
 
 def select_control_outputs(solution, observation, reference, grid, cfg, export_path):
-    """Export only selected XY, reusing the nominal required by dynamic checks."""
+    """Export only the selected XY path."""
     path_xy = None
-    feasible = jnp.bool_(True)
-    if export_path or cfg.DYNAMICS == 'dynamic':
+    if export_path:
         nominal = simulate(observation.x0, solution.state.U, cfg, observation.steering_prefix)
-        if cfg.DYNAMICS == 'dynamic':
-            if cfg.DYNAMIC_FEASIBILITY_CHECK:
-                feasible = db.trajectory_is_feasible(nominal, solution.state.U, cfg)
-            else:
-                feasible = jnp.all(jnp.isfinite(nominal)) & jnp.all(jnp.isfinite(solution.state.U))
-        if export_path:
-            path_xy = nominal[:, :2]
+        path_xy = nominal[:, :2]
     return ControlResult(
-        solution.state, grid, solution.state.U[0], path_xy, feasible, solution.top_paths,
+        solution.state, grid, solution.state.U[0], path_xy, solution.top_paths,
         solution.selection_metrics, reference)
 
 
@@ -864,9 +812,9 @@ def compensate_delay(x0, applied, cfg):
     """Kinematic state after DELAY_COMPENSATION seconds under the applied [accel, steer].
 
     Planning starts from where the car will be when the new command takes
-    effect, not where it was measured. Dynamic mode is left unchanged.
+    effect, not where it was measured.
     """
-    if cfg.DELAY_COMPENSATION <= 0.0 or cfg.DYNAMICS == 'dynamic':
+    if cfg.DELAY_COMPENSATION <= 0.0:
         return x0
     x = np.asarray(x0, dtype=float)
     a, delta = float(applied[0]), float(applied[1])
@@ -881,15 +829,9 @@ def compensate_delay(x0, applied, cfg):
 
 
 def speed_setpoint(x0, action, cfg):
-    """Published speed: current speed plus planned accel over the lead time.
-
-    Dynamic rollouts model the command itself (x0[7]), so they keep one DT.
-    """
-    if cfg.DYNAMICS == 'dynamic':
-        target = x0[7] + float(action[0]) * cfg.DT
-    else:
-        lead = cfg.SPEED_LEAD_TIME if action[0] > 0 else cfg.BRAKE_LEAD_TIME
-        target = x0[3] + float(action[0]) * lead
+    """Published speed: current speed plus planned accel over the lead time."""
+    lead = cfg.SPEED_LEAD_TIME if action[0] > 0 else cfg.BRAKE_LEAD_TIME
+    target = x0[3] + float(action[0]) * lead
     return float(np.clip(target, cfg.MIN_SPEED, cfg.MAX_SPEED))
 
 
@@ -906,7 +848,7 @@ def calc_waypoint_yaw(x, y):
     return np.append(yaw, yaw[0]) if repeated_endpoint else yaw
 
 def tunable_config_fields():
-    """MPPIConfig fields settable from ROS; NX follows DYNAMICS and NU is fixed."""
+    """MPPIConfig fields settable from ROS; NX and NU are fixed."""
     return [field for field in fields(MPPIConfig) if field.name not in ('NX', 'NU')]
 
 
@@ -1497,8 +1439,6 @@ class MPPI(Node):
             return None
         if tracker != 'acados':
             raise ValueError('tracker must be none or acados')
-        if self.config.DYNAMICS == 'dynamic':
-            raise ValueError('dynamic MPPI requires tracker:=none; acados assumes zero sideslip')
         from acados_tracker import AcadosTracker
         prebuilt_directory = self.get_parameter('tracker_prebuilt_dir').value
         if not prebuilt_directory:
@@ -1736,7 +1676,7 @@ class MPPI(Node):
         self.metrics.publish({
             'route_speed': route_speed_at(self.waypoints, x0[0], x0[1]),
             'commanded_speed': self._last_drive_command[1],
-            'measured_speed': np.hypot(x0[3], x0[4]) if self.config.DYNAMICS == 'dynamic' else x0[3],
+            'measured_speed': x0[3],
             'compute_ms': (time.perf_counter() - control_start) * 1e3,
             'period_ms': (control_start - last_start) * 1e3 if last_start is not None else float('nan'),
             'odom_age_ms': stamp_age_ms(now.nanoseconds, self._latest_odom_stamp),
@@ -1922,7 +1862,7 @@ class MPPI(Node):
             return
 
         now_sec = now.nanoseconds * 1e-9
-        x0 = self._observed_vehicle_state(odom)
+        x0 = odom
         if not np.isfinite(x0).all():
             self.get_logger().error('Non-finite odometry; stopping', throttle_duration_sec=1.0)
             self._publish_stop(now)
@@ -1967,23 +1907,12 @@ class MPPI(Node):
             np.float32(scan.range_max), steering_prefix, np.float32(scan.range_min),
             np.int32(scan.sequence), scan.pose)
 
-    def _observed_vehicle_state(self, odom):
-        """Use latest published setpoints, not command state from an older odom tick."""
-        if self.config.DYNAMICS == 'kinematic':
-            return odom
-        return np.concatenate((odom, self._last_drive_command))
-
     def _publish_control_result(self, result, observation, now):
         """Keep persistent arrays resident; read back only publication outputs."""
         self.control_state = result.state
         self.grid = result.grid
         self._publish_occupancy_grid(observation, now)
-        action, feasible = jax.device_get((result.action, result.feasible))
-        if not feasible:
-            self.get_logger().warning(
-                'No model-feasible MPPI trajectory; stopping', throttle_duration_sec=1.0)
-            self._publish_stop(now)
-            return
+        action = jax.device_get(result.action)
         self._publish_drive(action, observation.x0, now)
         if self.publish_selected_paths_enabled:
             path_xy = jax.device_get(result.path_xy)
@@ -2017,13 +1946,8 @@ class MPPI(Node):
         drive_msg.drive.steering_angle = float(action[1])
         step = self.config.DT if dt is None else dt
 
-        if self.config.DYNAMICS == 'dynamic':
-            # x0[7] is the previous setpoint, exactly as the dynamic rollout integrates it.
-            target_speed = np.clip(x0[7] + float(action[0]) * step,
-                                   self.config.MIN_SPEED, self.config.MAX_SPEED)
-        else:
-            target_speed = kinematic_speed_setpoint(
-                self._last_drive_command[1], x0[3], float(action[0]), self.config, dt=step)
+        target_speed = kinematic_speed_setpoint(
+            self._last_drive_command[1], x0[3], float(action[0]), self.config, dt=step)
 
         drive_msg.drive.speed = float(target_speed)
         self._send_drive_command(drive_msg)

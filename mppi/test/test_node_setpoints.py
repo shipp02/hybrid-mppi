@@ -20,12 +20,6 @@ class SpeedSetpointTest(unittest.TestCase):
         self.assertAlmostEqual(c.speed_setpoint(x0, [2., 0.], cfg), 1. + 2. * cfg.DT)
         self.assertAlmostEqual(c.speed_setpoint(x0, [-2., 0.], cfg), 1. - 2. * cfg.DT)
 
-    def test_dynamic_mode_keeps_command_memory_step(self):
-        cfg = c.MPPIConfig(DYNAMICS='dynamic', MAX_SPEED=4., SPEED_LEAD_TIME=0.5)
-        x0 = np.array([0., 0., 0., 2., 0., 0., 0., 1.5])
-        self.assertAlmostEqual(c.speed_setpoint(x0, [2., 0.], cfg), 1.5 + 2. * cfg.DT)
-
-
 class ScanGeometryTest(unittest.TestCase):
     def test_grid_follows_scan_layout(self):
         geometry = dict(num_beams=819, angle_min=-2.356, angle_max=2.356)

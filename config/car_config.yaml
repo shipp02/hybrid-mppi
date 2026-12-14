@@ -225,29 +225,6 @@ mppi_node:
     # Rollout integrator: rk4 (accurate) or euler (cheaper).
     integrator: rk4
 
-    # ------------------------------------------------------------ dynamic model
-    # Only used with dynamics: dynamic (tire model with slip). The values are
-    # starting estimates, not identified car parameters. Kinematic mode is the
-    # tested real-car setup.
-    dynamics: kinematic
-    mass: 3.5                    # [kg]
-    yaw_inertia: 0.05            # [kg m^2]
-    front_length: 0.16           # COM to front axle [m]
-    tire_mu: 0.8                 # friction coefficient; lower = earlier slide in the model
-    front_stiffness: 20.0        # cornering stiffness [N/rad]; front > rear = more oversteer
-    rear_stiffness: 20.0
-    front_drive_fraction: 0.5    # share of drive/brake force on the front axle
-    speed_response_time: 0.25    # [s] how fast the motor tracks a speed setpoint
-    max_steer_rate: 3.14         # [rad/s] steering slew limit for feasibility checks
-    dynamic_substeps: 10         # integration substeps per dt; raise if rollouts go NaN
-    blend_low_speed: 0.5         # [m/s] below this, kinematic behavior
-    blend_high_speed: 1.5        # [m/s] above this, full tire model
-    lateral_response_time: 0.1   # [s] low-speed lateral/yaw relaxation
-    max_sideslip: 0.6            # [rad] slip angle threshold for envelope cost / rejection
-    max_yaw_rate: 5.0            # [rad/s] yaw rate threshold for envelope cost / rejection
-    envelope_weight: 100.0       # soft slip/yaw-rate/speed envelope penalty in total cost
-    dynamic_feasibility_check: true  # false = soft envelope cost only (no hard stop/rejection)
-
     # ------------------------------------------------------------ acados tracker
     # none = MPPI drives directly. acados = MPPI plans, an MPC tracks the plan
     # (kinematic only; needs a build with -DMPPI_BUILD_ACADOS=ON, and no
