@@ -248,8 +248,6 @@ mppi_node:
     lat_accel_hinge_weight: 0.0
     pose_forward_offset: 0.0
     corridor_max_shift_steps: 10
-    corridor_reeval_radii: false
-    corridor_fallback_ticks: 0
     corridor_r_max: 0.5
     corridor_sqp_iters: 3
     corridor_yaw_weight: 1.0

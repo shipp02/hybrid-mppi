@@ -770,13 +770,6 @@ def compensate_delay(x0, applied, cfg):
                      x[1] + mean_speed * np.sin(mean_yaw) * dt, yaw, speed])
 
 
-def speed_setpoint(x0, action, cfg):
-    """Published speed: current speed plus planned accel over the lead time."""
-    lead = cfg.SPEED_LEAD_TIME if action[0] > 0 else cfg.BRAKE_LEAD_TIME
-    target = x0[3] + float(action[0]) * lead
-    return float(np.clip(target, cfg.MIN_SPEED, cfg.MAX_SPEED))
-
-
 def calc_waypoint_yaw(x, y):
     """Heading toward the next waypoint on a closed track, in radians."""
     points = np.column_stack((x, y))
@@ -955,7 +948,6 @@ class CorridorPlanSnapshot:
     sequence: int
     selection_metrics: object
     planning_ms: float
-    grid_snapshot: tuple | None = None
 
 
 class AsyncMetricRecorder:
@@ -1035,11 +1027,6 @@ class AsyncCorridorPlanner:
         if not self._thread.is_alive():
             self._thread.start()
 
-    def set_course(self, course):
-        """Swap the host raceline without triggering any JAX recompilation."""
-        with self._condition:
-            self.course = course
-
     def submit(self, observation, scan_pose, now_ns):
         """Queue latest observation without blocking; preserve unconsumed reset flags."""
         pose_copy = np.asarray(scan_pose, dtype=np.float32).copy()
@@ -1096,23 +1083,7 @@ class AsyncCorridorPlanner:
         result, nominal, corridor = self._plan_fn(
             self.control_state, planning, reference, self.grid, self.cfg,
             scan_pose, export_top_paths=self._publish_top_paths)
-        if self.cfg.CORRIDOR_REEVAL_RADII and hasattr(result.grid, 'spec'):
-            states, controls, corridor_host, free_dist, origin_cells, has_origin = jax.device_get((
-                nominal, result.state.U, corridor,
-                result.grid.free_distance, result.grid.origin_cells, result.grid.has_origin,
-            ))
-            spec = result.grid.spec
-            grid_snapshot = (
-                np.asarray(free_dist, dtype=float),
-                np.asarray(origin_cells, dtype=int),
-                float(spec.resolution),
-                float(spec.inflation_radius),
-                float(spec.distance_cap),
-                bool(has_origin),
-            )
-        else:
-            states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
-            grid_snapshot = None
+        states, controls, corridor_host = jax.device_get((nominal, result.state.U, corridor))
         self.control_state, self.grid = result.state, result.grid
         self._last_plan_mono = plan_start
         self._record_visualizations(states, corridor_host, result.top_paths, now_ns)
@@ -1127,7 +1098,6 @@ class AsyncCorridorPlanner:
             self._sequence,
             result.selection_metrics,
             planning_ms,
-            grid_snapshot=grid_snapshot,
         )
 
     def _record_visualizations(self, states, corridor, top_paths, now_ns):
@@ -1167,10 +1137,6 @@ class MPPI(Node):
 
         # corridor: smooth controls inside MPPI balls while preserving MPPI speed;
         # no race-line XY/yaw tracking. Smoothed controls seed the next MPPI step.
-        self.declare_parameter('tracker_reference', 'corridor')
-        self.tracker_reference = self.get_parameter('tracker_reference').value
-        if self.tracker_reference != 'corridor':
-            raise ValueError('tracker_reference must be corridor')
         self.declare_parameter('profile_control_stages', False)
         self.profiler = StageProfiler(self.get_parameter('profile_control_stages').value)
         if self.config.STEERING_DELAY_S and not self.config.CORRIDOR_ASYNC:
@@ -1692,30 +1658,18 @@ class MPPI(Node):
             else float(np.clip(solve_mono - last_action_mono, 1e-4, self.config.DT))
         )
         try:
-            grid_snap = getattr(snapshot, 'grid_snapshot', None) if self.config.CORRIDOR_REEVAL_RADII else None
             states, controls, corridor, k0, first_invalid = align_corridor_horizon(
-                snapshot.states, snapshot.controls, snapshot.corridor, planning_x0, self.config,
-                grid_snapshot=grid_snap,
-            )
+                snapshot.states, snapshot.controls, snapshot.corridor, planning_x0, self.config)
             with self.profiler.measure('mpc.total'):
                 tracked = self.tracker.solve(
                     planning_x0, states, controls, self._last_tracker_action,
                     reference=states, corridor=corridor)
-            self._last_tracked_plan = tracked.copy()
-            self._last_tracked_mono = solve_mono
-            self._consecutive_mpc_fallbacks = 0
         except (RuntimeError, ValueError) as exc:
-            fallback_action = self._fallback_async_action(solve_mono)
-            if fallback_action is not None:
-                tracked = fallback_action
-                self._async_stats.fallbacks += 1
-                k0, first_invalid = 0, None
-            else:
-                self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
-                self._async_stats.fallbacks += 1
-                with self.profiler.measure('host.stop_publish'):
-                    self._publish_stop(now)
-                return
+            self.get_logger().error(f'Tracker rejected command: {exc}', throttle_duration_sec=1.0)
+            self._async_stats.fallbacks += 1
+            with self.profiler.measure('host.stop_publish'):
+                self._publish_stop(now)
+            return
 
         self._last_tracker_action = tracked[0].copy()
         self._last_tracker_action_mono = solve_mono  # interval to the next command includes its solve
@@ -1732,19 +1686,6 @@ class MPPI(Node):
         with self.profiler.measure('host.metrics'):
             self._publish_metrics(observation, control_start, now, snapshot.selection_metrics)
         self._log_control_stats(control_start)
-
-    def _fallback_async_action(self, solve_mono):
-        """Shift previous collision-free tracked plan for up to CORRIDOR_FALLBACK_TICKS."""
-        max_ticks = getattr(self.config, 'CORRIDOR_FALLBACK_TICKS', 0)
-        plan = getattr(self, '_last_tracked_plan', None)
-        plan_mono = getattr(self, '_last_tracked_mono', None)
-        count = getattr(self, '_consecutive_mpc_fallbacks', 0)
-        if max_ticks <= 0 or plan is None or plan_mono is None or count >= max_ticks:
-            return None
-        elapsed = max(0.0, solve_mono - plan_mono)
-        shift = min(int(elapsed / self.config.DT), len(plan) - 1)
-        self._consecutive_mpc_fallbacks = count + 1
-        return np.vstack((plan[shift:], np.repeat(plan[-1:], shift, axis=0)))
 
     def _prepare_control_observation(self, now):
         """Validate sensors and compute host-side timing/reset policy."""

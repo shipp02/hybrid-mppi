@@ -23,17 +23,12 @@ PARAMETERS = {
     # Hybrid MPPI-MPC (arXiv 2208.02439): MPPI selects the route and constructs
     # clearance balls; acados MPC smooths controls inside them while tracking
     # MPPI speed targets (no race-line XY/yaw or MPPI control-reference tracking).
-    'tracker': 'acados',
-    'tracker_reference': 'corridor',
     'publish_corridor': True,
     'max_speed': 6.0,
     # plan from where the car will be when the command lands (~15 ms compute plus
     # sim stepping); gentler MPC steering corrections are robust to that delay
     'delay_compensation': 0.03,
     'corridor_steer_rate_weight': 200.0,
-    # gym speed loop is P with gain ~4.75 accelerating, ~19 braking
-    'speed_lead_time': 0.2,
-    'brake_lead_time': 0.05,
     # sim odom is base_link (rear axle); sim.yaml mounts the LiDAR 0.275 m ahead
     'lidar_forward_offset': 0.275,
 }

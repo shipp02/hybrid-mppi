@@ -19,9 +19,6 @@ class MPPIConfig:
     LAT_ACCEL_COST_REF_SPEED: float = 0.0  # >0: scale steering R/Rd costs by (v/v_ref)^2 [m/s]
     LAT_ACCEL_MAX: float = 2.5  # soft lateral-accel grip hinge threshold [m/s^2]
     LAT_ACCEL_HINGE_WEIGHT: float = 0.0  # >0: penalty weight on max(0, |a_lat| - LAT_ACCEL_MAX)^2
-    # speed setpoint = v + a * lead; a P speed loop needs lead ~ 1/gain to realize a
-    SPEED_LEAD_TIME: float = 0.05  # when accelerating
-    BRAKE_LEAD_TIME: float = 0.05  # when braking (speed loops often brake harder)
 
     # ---------------------------------------------------
     # TODO: you may need to tune the following parameters
@@ -38,7 +35,7 @@ class MPPIConfig:
     Rd: tuple = (0.01, 1.0)  # input difference cost [a, delta]
     OBSTACLE_WEIGHT: float = 10.0  # scale of the blocked-cell penalty
 
-    # Hybrid MPPI-MPC (arXiv 2208.02439 inspiration), tracker_reference:=corridor:
+    # Hybrid MPPI-MPC (arXiv 2208.02439 inspiration), corridor mode:
     # MPC smooths controls inside balls around MPPI, retaining MPPI speed targets.
     CORRIDOR_R_MAX: float = 0.5  # largest ball radius [m] (paper r_max)
     CORRIDOR_Q: float = 0.0  # optional MPC position regularizer toward ball centers
@@ -63,8 +60,6 @@ class MPPIConfig:
     CORRIDOR_ASYNC: bool = False
     CORRIDOR_MPC_RATE_HZ: float = 50.0
     CORRIDOR_MAX_SHIFT_STEPS: int = 10
-    CORRIDOR_REEVAL_RADII: bool = False
-    CORRIDOR_FALLBACK_TICKS: int = 0
     COURSE_LAT_ACCEL_MAX: float = 0.0  # >0: optional tighter limit on GRIP_MARGIN * MAX_LAT_ACCEL
     # predict the measured state this far ahead [s] with the applied command, so plans
     # start where the car is when the new command lands (compute delay)
@@ -108,8 +103,6 @@ class MPPIConfig:
             raise ValueError('corridor_mpc_rate_hz must be finite and positive')
         if not isinstance(self.CORRIDOR_MAX_SHIFT_STEPS, int) or self.CORRIDOR_MAX_SHIFT_STEPS < 0:
             raise ValueError('corridor_max_shift_steps must be a nonnegative integer')
-        if not isinstance(self.CORRIDOR_FALLBACK_TICKS, int) or self.CORRIDOR_FALLBACK_TICKS < 0:
-            raise ValueError('corridor_fallback_ticks must be a nonnegative integer')
         if not math.isfinite(self.COURSE_LAT_ACCEL_MAX) or self.COURSE_LAT_ACCEL_MAX < 0:
             raise ValueError('course_lat_accel_max must be finite and nonnegative')
         if not math.isfinite(self.UNDERSTEER) or self.UNDERSTEER < 0:

@@ -326,7 +326,7 @@ class DelayCompensationTest(unittest.TestCase):
 class NodeCorridorTest(unittest.TestCase):
     def make_node(self, reference='corridor'):
         node = object.__new__(c.MPPI)
-        node.config, node.tracker_reference = c.MPPIConfig(H=2), reference
+        node.config = c.MPPIConfig(H=2)
         node.tracker = Mock()
         node.tracker.solve.return_value = np.array([[0.5, 0.1], [0.4, 0.2]])
         node._last_tracker_action = np.zeros(2)
@@ -476,7 +476,6 @@ class AsyncCorridorTest(unittest.TestCase):
                                    STEERING_DELAY_S=0.075, DELAY_COMPENSATION=0.5)
         node._steering_history = c.SentSteeringHistory(0.075)
         node._steering_history.record(1_000_000_000, 0.2)
-        node.tracker_reference = 'corridor'
         node.tracker = Mock()
         node.tracker.solve.return_value = np.array([[1.0, 0.1], [0.5, 0.05], [0.0, 0.0]])
         node._last_tracker_action = np.zeros(2)
