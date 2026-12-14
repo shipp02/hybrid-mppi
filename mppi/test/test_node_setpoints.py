@@ -28,14 +28,12 @@ class SpeedSetpointTest(unittest.TestCase):
 
 class ScanGeometryTest(unittest.TestCase):
     def test_grid_follows_scan_layout(self):
-        scan = (np.zeros(819), -2.356, 4.712 / 818, 0.05, 25., 'laser', None)
-        geometry = c.MPPI._scan_geometry(scan)
-        self.assertEqual(geometry['num_beams'], 819)
-        self.assertAlmostEqual(geometry['angle_min'], -2.356)
-        self.assertAlmostEqual(geometry['angle_max'], 2.356)
-        grid = c.og.OccupancyGrid.create(width=3., height=7., middle=(1.5, 1.), resolution=0.05,
+        geometry = dict(num_beams=819, angle_min=-2.356, angle_max=2.356)
+        grid = c.og.OccupancyGrid.create(width=3., height=7., resolution=0.05,
                                          inflation_radius=0.15, distance_cap=0.25, **geometry)
-        self.assertEqual(grid.from_scan(np.full(819, 5., np.float32)).cells.shape, grid.spec.shape)
+        self.assertEqual(grid.spec.num_beams, 819)
+        updated = grid.from_scan(np.full(819, 5., np.float32))
+        self.assertEqual(updated.occ.shape, grid.spec.shape)
 
 
 if __name__ == '__main__':

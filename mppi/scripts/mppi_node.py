@@ -194,12 +194,6 @@ def trajectory_to_car_frame(ref_traj, x, y, yaw):
     )
 
 
-def trajectory_to_grid_frame(trajectory, fallback_pose, grid):
-    """Query accumulated evidence at its measured pose, not a predicted plan origin."""
-    pose = jnp.where(grid.has_pose, grid.pose, fallback_pose[:3])
-    return trajectory_to_car_frame(trajectory, pose[0], pose[1], pose[2])
-
-
 def rollout_speed(X, cfg):
     """Scalar forward speed magnitude along a trajectory."""
     if cfg.DYNAMICS == 'dynamic':
