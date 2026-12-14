@@ -29,9 +29,10 @@ class MiraRebaseTest(unittest.TestCase):
         x = jnp.linspace(0., 5., 20)
         course = jnp.column_stack((x, x * 0, x * 0, x * 0 + 1.))
         reference = c.build_reference(observation.x0, course, cfg)
-        result, _ = c.tracking_control_step(state, observation, reference, grid, cfg)
-        self.assertEqual(result.action.shape, (2,))
-        self.assertTrue(np.isfinite(np.asarray(result.action)).all())
+        result, _, _ = c.corridor_control_step(
+            state, observation, reference, grid, cfg, observation.x0[:3])
+        self.assertEqual(result.state.U.shape, (3, 2))
+        self.assertTrue(np.isfinite(np.asarray(result.state.U)).all())
 
 
 if __name__ == '__main__':

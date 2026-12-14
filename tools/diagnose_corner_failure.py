@@ -100,7 +100,7 @@ def plot_corner(recorder, laser, route, path, count=4):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--config', type=Path,
-                        default=sim.ROOT/'config/car_config_kinematic_async_mpc.yaml')
+                        default=sim.ROOT/'config/car_config.yaml')
     parser.add_argument('--map', type=Path, default=sim.ROOT.parent/'mppi-lab/levineAmazing.yaml')
     parser.add_argument('--solver', type=Path, required=True)
     parser.add_argument('--generate', action='store_true')
