@@ -10,6 +10,8 @@ the LiDAR grid's clearance:
 
     r_t = min(r_max, clearance(p_t) - car radius)
 
+with car radius = cfg.CORRIDOR_CAR_RADIUS, or the planner's obstacle inflation when unset.
+
 the paper's solution when nothing pulls the center sideways. It is deterministic,
 so the corridor does not jitter from one tick to the next.
 """
@@ -47,7 +49,7 @@ def plan_corridor(nominal, scan_pose, grid, cfg):
     del scan_pose
     centers = nominal[:, :2]
     clearance = grid.clearance(centers)
-    room = clearance - grid.spec.inflation_radius
+    room = clearance - (cfg.CORRIDOR_CAR_RADIUS or grid.spec.inflation_radius)
     in_grid = grid.contains(centers)
     tail = jnp.arange(centers.shape[0]) > 0
     free_in_grid = in_grid & (room > 0.0)

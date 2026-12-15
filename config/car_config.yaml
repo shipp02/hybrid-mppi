@@ -142,6 +142,8 @@ mppi_node:
     stop_margin: 0.3
     # Soft push away from obstacles and walls closer than obstacle_inflation +
     # clearance_range [m]: 0 beyond that, clearance_weight at the inflated edge.
+    # The push reaches max(clearance_range, corridor_r_max), so a range below
+    # corridor_r_max (the largest tracker circle) has no effect.
     # Between an obstacle and a wall the two pushes balance, so the car passes in
     # the middle of the gap; on curves it keeps off the walls. Unlike a larger
     # obstacle_inflation it never makes a narrow gap impassable.
@@ -153,7 +155,7 @@ mppi_node:
     #           at the middle of the gap. 10 on the car after the body scraped the
     #           inner wall of corners with the LiDAR point right at the inflation.
     clearance_weight: 10.0
-    clearance_range: 0.25
+    clearance_range: 0.5
 
     # ------------------------------------------------------------ sampling
     # Temperature: how strongly the best samples dominate the average.
@@ -250,6 +252,12 @@ mppi_node:
     pose_forward_offset: 0.0
     corridor_max_shift_steps: 10
     corridor_r_max: 0.5
+    # The MPC's circles are clearance - this [m]: about the car's half width (0.155),
+    # so the MPC keeps some freedom where the plan uses the obstacle_inflation margin
+    # and still refuses a plan that starts in contact. 0 uses obstacle_inflation,
+    # which braked the car to a stop beside a parked car in the gym sim.
+    #   not yet run on the car; sim passes left 3.7-6.5 cm body gaps.
+    corridor_car_radius: 0.155
     corridor_sqp_iters: 3
     corridor_yaw_weight: 1.0
     corridor_steer_weight: 1.0

@@ -55,6 +55,17 @@ class CorridorTest(unittest.TestCase):
         _, radii = cr.plan_corridor(straight_plan(), self.x0, grid, self.cfg)
         np.testing.assert_array_equal(np.asarray(radii), 0.0)
 
+    def test_car_radius_leaves_balls_open_inside_the_planner_inflation(self):
+        from dataclasses import replace
+        # 0.20 m clearance: inside the planner's 0.22 m margin, outside the car body
+        grid = replace(self.grid, spec=replace(self.grid.spec, inflation_radius=0.22),
+                       free_distance=jnp.full_like(self.grid.free_distance, 0.20))
+        _, shared = cr.plan_corridor(straight_plan(), self.x0, grid, self.cfg)
+        np.testing.assert_array_equal(np.asarray(shared)[:10], 0.0)
+        body = replace(self.cfg, CORRIDOR_CAR_RADIUS=0.155)
+        _, radii = cr.plan_corridor(straight_plan(), self.x0, grid, body)
+        np.testing.assert_allclose(np.asarray(radii)[:10], 0.045, atol=1e-6)
+
     def test_occupied_centers_are_not_given_large_balls(self):
         from dataclasses import replace
         occ = jnp.ones_like(self.grid.occ)
