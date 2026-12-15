@@ -276,6 +276,26 @@ User requests: "Make the change to the code and ensure the car_config.yaml is re
 
 New setting `corridor_car_radius` (default 0: use `obstacle_inflation`), set to 0.155 in `config/car_config.yaml`. It replaces the sim-only `--corridor-radius` flag used above, so that command now runs without the flag. The five cases run from the config file gave the same results and gaps as the sim-only run. Tests: 143 passed, 3 skipped. Not run: the other parked-car cases, the blocked case, laps, the ROS node, the car.
 
+## ROS check on the Jetson
+
+User request: "Try running the controller in the f1tenth_gym_ros on the jetson so we can test if the whole thing works in ros".
+
+Commit `6cbe452` as installed on the Jetson, gym_bridge plus `mppi_node.py` (async MPPI + acados MPC on the GPU) with the car config, `ROS_DOMAIN_ID=77`, localhost only. Overrides: `odom_topic:=/ego_racecar/odom`, `lidar_forward_offset:=0.275`, `max_speed`. No parked car.
+
+```sh
+# on the Jetson; harness is not in the repository
+bash ~/f1tenth_ws/run_logs/gym_ros_sim/run.sh <max_speed> 90
+python3 ~/f1tenth_ws/run_logs/gym_ros_sim/summarize.py <run folder>
+```
+
+| max_speed | Driven | Mean / peak speed | Returns to start | Collisions | Controller warnings |
+|---|---|---|---|---|---|
+| 2 m/s | 141.7 m in 104 s | 1.37 / 2.00 m/s | 2 | 0 | 0 |
+| 4 m/s | 218.7 m in 106 s | 2.06 / 4.00 m/s | 3 | 0 | 1 scan/pose gap error, 1 "no scan" warning |
+
+- The harness needed two workarounds, both in gym_bridge and not the controller: `f110_gym` loaded from `~/f1tenth_gym` without gym 0.26's wrappers, and the scan's `angle_increment` corrected to fov/(beams − 1), without which the node rejected every scan.
+- Loop latency was mean 22 ms at 2 m/s (over the 20 ms period on most ticks) and 8 ms at 4 m/s; the difference is unexplained.
+
 ## Not established
 
 - **Whether extra proposals that accelerate and swerve** would find the way past in closed loop. Not tried.
